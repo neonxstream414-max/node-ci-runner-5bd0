@@ -1,4 +1,4 @@
-name: MHB Remux Worker
+name: CI Task Runner
 
 on:
   workflow_dispatch:
