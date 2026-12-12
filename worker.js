@@ -85,6 +85,9 @@ function getGDriveAuth(gdrive) {
 }
 
 function extractGDriveFileId(url) {
+    if (!/drive\.google\.com|docs\.google\.com|drive\.usercontent\.google\.com/i.test(url)) {
+        return null;
+    }
     const m1 = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
     if (m1) return m1[1];
     const m2 = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
@@ -128,7 +131,7 @@ async function downloadInput(url, gdrive) {
 
     if (gdId) {
         console.log('[DL] Downloading via gdown:', gdId);
-        await runCmd('gdown', ['--fuzzy', url, '-O', WORK_DIR + '/']);
+        await runCmd('gdown', [url, '-O', WORK_DIR + '/']);
         const files = fs.readdirSync(WORK_DIR).filter(f => !f.endsWith('.png') && !f.endsWith('.xml') && !f.endsWith('.srt'));
         if (files.length > 0) return path.join(WORK_DIR, files[0]);
     }
