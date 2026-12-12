@@ -292,7 +292,7 @@ async function main() {
 
     const metaTpl = job.metadataTemplate || {};
     const codecTpl = job.codecTemplate || {};
-    const siteName = metaTpl.siteName || 'MovieHubBD';
+    const siteName = metaTpl.siteName || '';
     const baseNoExt = path.basename(outName, '.mkv');
     const yearMatch = baseNoExt.match(/(19|20)\d{2}/);
     const year = yearMatch ? yearMatch[0] : '';
