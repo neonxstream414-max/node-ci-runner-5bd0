@@ -274,6 +274,8 @@ function parseTitleAndYear(origBase) {
     let s = String(origBase || '')
         // Strip leading [site.com] or www.site.com -
         .replace(/^(?:\[[^\]]+\]|(?:www\.)?[a-z0-9-]+\.[a-z]{2,15})\s*[-_–—]*\s*/i, '')
+        // Strip leading site/group name without TLD (e.g. "Vegamovies - ", "1TamilMV - ", "HDHub4u_")
+        .replace(/^(?:vegamovies|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|yts)\s*[-_–—.:]+\s*/i, '')
         // Strip trailing @handle or -Group.tld
         .replace(/@[a-z0-9_]+/gi, ' ')
         .replace(/\s+/g, ' ');
