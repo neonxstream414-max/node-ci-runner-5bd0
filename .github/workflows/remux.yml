@@ -1,0 +1,47 @@
+name: MHB Remux Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job ID'
+        required: true
+        type: string
+      callback_base:
+        description: 'Callback Base URL'
+        required: true
+        type: string
+      job_token:
+        description: 'One-time Job Token'
+        required: true
+        type: string
+
+jobs:
+  remux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout worker
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install media tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg mkvtoolnix aria2 python3-pip
+          pip3 install -q yt-dlp gdown
+
+      - name: Install Node dependencies
+        run: npm install --omit=dev
+
+      - name: Run Remux Worker
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          CALLBACK_BASE: ${{ github.event.inputs.callback_base }}
+          JOB_TOKEN: ${{ github.event.inputs.job_token }}
+          GH_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: node worker.js
