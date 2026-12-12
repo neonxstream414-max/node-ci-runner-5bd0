@@ -456,6 +456,7 @@ async function main() {
         { timeout: 20000 }
     );
     const job = jobRes.data;
+    const isEncodeStage = String(job.stage || 'remux').startsWith('encode_');
 
     let posterPath = null;
     if (job.hasPoster) {
@@ -467,12 +468,12 @@ async function main() {
         fs.writeFileSync(posterPath, Buffer.from(pRes.data));
     }
 
-    await report({ status: 'downloading', progress: 15, step: 'Downloading source media...' });
+    await report({ status: 'downloading', progress: 15, step: isEncodeStage ? `Downloading source for ${job.targetHeight}p encode...` : 'Downloading source media...' });
     const inputPath = await downloadInput(job.url, job.gdrive);
     console.log('[INPUT]', inputPath);
 
-    await report({ status: 'scanning_subtitles', progress: 48, step: 'Inspecting & scanning subtitles for domains...' });
-    const worldTlds = await loadWorldTldSet();
+    await report({ status: 'scanning_subtitles', progress: 38, step: isEncodeStage ? 'Inspecting streams...' : 'Inspecting & scanning subtitles for domains...' });
+    const worldTlds = isEncodeStage ? null : await loadWorldTldSet();
     const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
     const mkvInfo = JSON.parse(mkvJsonRaw);
     const tracks = Array.isArray(mkvInfo.tracks) ? mkvInfo.tracks : [];
@@ -481,39 +482,119 @@ async function main() {
     const audioTracks = tracks.filter(t => t.type === 'audio');
     const subTracks = tracks.filter(t => t.type === 'subtitles');
 
+    // Detect real source height (e.g., 2160, 1080, 720, 480)
+    const dimsStr = String(videoTracks[0]?.properties?.pixel_dimensions || '');
+    const dimParts = dimsStr.split('x');
+    const sourceWidth = parseInt(dimParts[0] || '0', 10);
+    let sourceHeight = parseInt(dimParts[1] || '0', 10);
+    if (!sourceHeight && sourceWidth) {
+        if (sourceWidth >= 3800) sourceHeight = 2160;
+        else if (sourceWidth >= 2500) sourceHeight = 1440;
+        else if (sourceWidth >= 1900) sourceHeight = 1080;
+        else if (sourceWidth >= 1260) sourceHeight = 720;
+        else sourceHeight = 480;
+    }
+
     const subtitleReport = { kept: [], avoided: [] };
     const cleanSubIds = [];
 
-    for (const sub of subTracks) {
-        const lang = sub.properties?.language || 'und';
-        const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
-        try {
-            await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:${sub.id}`, '-c:s', 'srt', tempSrt]);
-            const text = fs.existsSync(tempSrt) ? fs.readFileSync(tempSrt, 'utf8') : '';
-            const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
-            if (matched) {
-                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
-                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain found: ${matched}`);
-            } else {
-                cleanSubIds.push(sub.id);
-                subtitleReport.kept.push({ id: sub.id, language: lang });
-                console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
-            }
-        } catch (e) {
-            // Bitmap subtitle (PGS/VobSub) or non-text: keep if cannot be text-scanned
+    if (isEncodeStage) {
+        // Subtitles in Stage 1 GDrive file are already domain-scanned & clean
+        for (const sub of subTracks) {
             cleanSubIds.push(sub.id);
-            subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
+            subtitleReport.kept.push({ id: sub.id, language: sub.properties?.language || 'und' });
+        }
+    } else {
+        for (const sub of subTracks) {
+            const lang = sub.properties?.language || 'und';
+            const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
+            try {
+                await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:${sub.id}`, '-c:s', 'srt', tempSrt]);
+                const text = fs.existsSync(tempSrt) ? fs.readFileSync(tempSrt, 'utf8') : '';
+                const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
+                if (matched) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
+                    console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain found: ${matched}`);
+                } else {
+                    cleanSubIds.push(sub.id);
+                    subtitleReport.kept.push({ id: sub.id, language: lang });
+                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
+                }
+            } catch (e) {
+                cleanSubIds.push(sub.id);
+                subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
+            }
         }
     }
 
-    await report({ status: 'remuxing', progress: 60, step: 'Cleaning metadata & remuxing MKV (0%)...', subtitleReport });
+    // If encode stage, transcode video to targetHeight while copying audio & clean subtitles
+    let muxInputPath = inputPath;
+    let effectiveVideoTracks = videoTracks;
+    let effectiveAudioTracks = audioTracks;
+    let effectiveSubIds = cleanSubIds;
+    let effectiveSubTracks = subTracks;
+
+    if (isEncodeStage && job.targetHeight) {
+        const ep = job.encodingPresets || {};
+        const vCodec = ep.videoCodec === 'libx265' ? 'libx265' : 'libx264';
+        const preset = ep.preset || 'fast';
+        const th = Number(job.targetHeight);
+        const crf = th >= 1080 ? (ep.crf1080 ?? 20) : th >= 720 ? (ep.crf720 ?? 22) : (ep.crf480 ?? 24);
+        const durationNs = Number(mkvInfo?.container?.properties?.duration || 0);
+        const durationSecTotal = durationNs > 0 ? durationNs / 1e9 : 0;
+
+        const encodedTemp = path.join(WORK_DIR, `encoded_${th}p.mkv`);
+        await report({ status: 'encoding', progress: 42, step: `Encoding ${th}p (${vCodec}, audio copy)...` });
+
+        const ffArgs = [
+            '-y', '-i', inputPath,
+            '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
+            '-vf', `scale=-2:${th}`,
+            '-c:v', vCodec,
+            '-preset', String(preset),
+            '-crf', String(crf),
+            '-pix_fmt', 'yuv420p',
+            '-c:a', 'copy',
+            '-c:s', 'copy',
+            '-progress', 'pipe:1',
+            encodedTemp
+        ];
+
+        let lastFfReport = 0;
+        await runCmd('ffmpeg', ffArgs, (chunk) => {
+            if (durationSecTotal > 0) {
+                const m = chunk.match(/out_time_ms=(\d+)/);
+                if (m) {
+                    const curSec = parseInt(m[1], 10) / 1e6;
+                    const encPct = Math.min(100, Math.max(0, Math.round((curSec / durationSecTotal) * 100)));
+                    const now = Date.now();
+                    if (now - lastFfReport > 3000) {
+                        lastFfReport = now;
+                        const pct = Math.min(74, 42 + Math.round((encPct / 100) * 32));
+                        report({ status: 'encoding', progress: pct, step: `Encoding ${th}p (${encPct}%)...` });
+                    }
+                }
+            }
+        });
+
+        muxInputPath = encodedTemp;
+        const { out: encJsonRaw } = await runCmd('mkvmerge', ['-J', muxInputPath]);
+        const encInfo = JSON.parse(encJsonRaw);
+        const encTracks = Array.isArray(encInfo.tracks) ? encInfo.tracks : [];
+        effectiveVideoTracks = encTracks.filter(t => t.type === 'video');
+        effectiveAudioTracks = encTracks.filter(t => t.type === 'audio');
+        effectiveSubTracks = encTracks.filter(t => t.type === 'subtitles');
+        effectiveSubIds = effectiveSubTracks.map(t => t.id);
+    }
+
+    await report({ status: 'remuxing', progress: isEncodeStage ? 75 : 60, step: 'Cleaning metadata & remuxing MKV (0%)...', subtitleReport });
 
     const origBase = path.basename(inputPath, path.extname(inputPath));
     const smart = buildSmartFilename({
         origBase,
-        videoTracks,
-        audioTracks,
-        cleanSubCount: cleanSubIds.length,
+        videoTracks: effectiveVideoTracks,
+        audioTracks: effectiveAudioTracks,
+        cleanSubCount: effectiveSubIds.length,
         prefix: job.filenamePrefix || ''
     });
     const outName = job.customFileName
@@ -537,9 +618,9 @@ async function main() {
         '--title', globalTitle
     ];
 
-    if (videoTracks.length > 0) {
-        args.push('--video-tracks', videoTracks.map(t => t.id).join(','));
-        for (const t of videoTracks) {
+    if (effectiveVideoTracks.length > 0) {
+        args.push('--video-tracks', effectiveVideoTracks.map(t => t.id).join(','));
+        for (const t of effectiveVideoTracks) {
             const lang = langDisplayName(t.properties?.language);
             const cname = codecTpl.videoCodecName || fillVars(metaTpl.trackNames?.video || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.videoCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
@@ -547,9 +628,9 @@ async function main() {
         }
     }
 
-    if (audioTracks.length > 0) {
-        args.push('--audio-tracks', audioTracks.map(t => t.id).join(','));
-        for (const t of audioTracks) {
+    if (effectiveAudioTracks.length > 0) {
+        args.push('--audio-tracks', effectiveAudioTracks.map(t => t.id).join(','));
+        for (const t of effectiveAudioTracks) {
             const lang = langDisplayName(t.properties?.language);
             const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.audioCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
@@ -557,9 +638,9 @@ async function main() {
         }
     }
 
-    if (cleanSubIds.length > 0) {
-        args.push('--subtitle-tracks', cleanSubIds.join(','));
-        for (const t of subTracks.filter(s => cleanSubIds.includes(s.id))) {
+    if (effectiveSubIds.length > 0) {
+        args.push('--subtitle-tracks', effectiveSubIds.join(','));
+        for (const t of effectiveSubTracks.filter(s => effectiveSubIds.includes(s.id))) {
             const lang = langDisplayName(t.properties?.language);
             const cname = codecTpl.subCodecName || fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.subCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
@@ -602,7 +683,7 @@ async function main() {
         args.push('--attachment-name', 'cover.png', '--attachment-mime-type', 'image/png', '--attach-file', posterPath);
     }
 
-    args.push(inputPath);
+    args.push(muxInputPath);
     let lastMkvReport = 0;
     await runCmd('mkvmerge', args, (chunk) => {
         const m = chunk.match(/Progress:\s*(\d+)%/i);
@@ -626,9 +707,15 @@ async function main() {
 
     const auth = getGDriveAuth(job.gdrive);
     const drive = google.drive({ version: 'v3', auth });
-    const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
-    const folderName = deriveFolderName(outName, job.customFileName ? null : smart.titleYear);
-    const folder = await ensureGDriveFolder(drive, parentId, folderName);
+    let folder;
+    if (job.existingFolderId) {
+        const fRes = await drive.files.get({ fileId: job.existingFolderId, fields: 'id,name,webViewLink', supportsAllDrives: true });
+        folder = fRes.data;
+    } else {
+        const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
+        const folderName = deriveFolderName(outName, job.customFileName ? null : smart.titleYear);
+        folder = await ensureGDriveFolder(drive, parentId, folderName);
+    }
 
     let uploadedBytes = 0, lastUpReport = 0;
     const uploadStream = fs.createReadStream(outputPath);
@@ -669,6 +756,7 @@ async function main() {
         step: 'Completed',
         outputFileName: outName,
         outputSize,
+        sourceHeight,
         gdriveFolderId: folder.id,
         gdriveFolderName: folder.name,
         gdriveFolderUrl: folder.webViewLink || `https://drive.google.com/drive/folders/${folder.id}`,
