@@ -1,0 +1,432 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn, execSync } = require('child_process');
+const axios = require('axios');
+const { google } = require('googleapis');
+
+const JOB_ID = process.env.JOB_ID;
+const CALLBACK_BASE = (process.env.CALLBACK_BASE || '').replace(/\/+$/, '');
+const JOB_TOKEN = process.env.JOB_TOKEN;
+const GH_RUN_URL = process.env.GH_RUN_URL || '';
+
+const WORK_DIR = path.resolve('./work');
+fs.mkdirSync(WORK_DIR, { recursive: true });
+
+const LANG_NAMES = {
+    eng: 'English', en: 'English', hin: 'Hindi', hi: 'Hindi',
+    ben: 'Bengali', bn: 'Bengali', tam: 'Tamil', ta: 'Tamil',
+    tel: 'Telugu', te: 'Telugu', mal: 'Malayalam', ml: 'Malayalam',
+    kan: 'Kannada', kn: 'Kannada', mar: 'Marathi', mr: 'Marathi',
+    pan: 'Punjabi', pa: 'Punjabi', urd: 'Urdu', ur: 'Urdu',
+    jpn: 'Japanese', ja: 'Japanese', kor: 'Korean', ko: 'Korean',
+    chi: 'Chinese', zho: 'Chinese', zh: 'Chinese', spa: 'Spanish', es: 'Spanish',
+    fre: 'French', fra: 'French', fr: 'French', ger: 'German', deu: 'German', de: 'German',
+    ara: 'Arabic', ar: 'Arabic', rus: 'Russian', ru: 'Russian',
+    por: 'Portuguese', pt: 'Portuguese', ita: 'Italian', it: 'Italian',
+    tur: 'Turkish', tr: 'Turkish', ind: 'Indonesian', id: 'Indonesian'
+};
+
+function langDisplayName(code) {
+    if (!code) return '';
+    const c = String(code).toLowerCase().trim();
+    if (c === 'und' || c === 'unknown') return '';
+    return LANG_NAMES[c] || c.toUpperCase();
+}
+
+async function report(payload) {
+    try {
+        await axios.post(
+            `${CALLBACK_BASE}/api/github/worker/callback/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
+            { ...payload, runUrl: GH_RUN_URL },
+            { timeout: 15000 }
+        );
+    } catch (e) {
+        console.error('[CALLBACK WARN]', e.message);
+    }
+}
+
+function runCmd(bin, args) {
+    return new Promise((resolve, reject) => {
+        const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '', err = '';
+        proc.stdout.on('data', d => { out += d.toString(); });
+        proc.stderr.on('data', d => { err += d.toString(); });
+        proc.on('close', code => {
+            if (code === 0) resolve({ out, err });
+            else reject(new Error(`${bin} exited with code ${code}: ${err.slice(-500)}`));
+        });
+        proc.on('error', reject);
+    });
+}
+
+function getGDriveAuth(gdrive) {
+    if (gdrive?.authType === 'service_account' && gdrive.serviceAccountJson) {
+        const creds = typeof gdrive.serviceAccountJson === 'string'
+            ? JSON.parse(gdrive.serviceAccountJson)
+            : gdrive.serviceAccountJson;
+        return new google.auth.GoogleAuth({
+            credentials: creds,
+            scopes: ['https://www.googleapis.com/auth/drive']
+        });
+    }
+    const oauth2 = new google.auth.OAuth2(gdrive.clientId, gdrive.clientSecret);
+    oauth2.setCredentials({ refresh_token: gdrive.refreshToken });
+    return oauth2;
+}
+
+function extractGDriveFileId(url) {
+    const m1 = url.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (m1) return m1[1];
+    const m2 = url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    if (m2) return m2[1];
+    return null;
+}
+
+async function downloadInput(url, gdrive) {
+    // 1. Google Drive via API if credentials exist
+    const gdId = extractGDriveFileId(url);
+    if (gdId && gdrive?.connected) {
+        try {
+            console.log('[DL] Downloading from Google Drive API:', gdId);
+            const auth = getGDriveAuth(gdrive);
+            const drive = google.drive({ version: 'v3', auth });
+            const meta = await drive.files.get({ fileId: gdId, fields: 'name,size', supportsAllDrives: true });
+            const dest = path.join(WORK_DIR, meta.data.name || `input_${gdId}.mkv`);
+            const res = await drive.files.get({ fileId: gdId, alt: 'media', supportsAllDrives: true }, { responseType: 'stream' });
+            await new Promise((resolve, reject) => {
+                const ws = fs.createWriteStream(dest);
+                res.data.pipe(ws);
+                ws.on('finish', resolve);
+                ws.on('error', reject);
+            });
+            return dest;
+        } catch (e) {
+            console.warn('[DL] GDrive API failed, falling back to gdown:', e.message);
+        }
+    }
+
+    if (gdId) {
+        console.log('[DL] Downloading via gdown:', gdId);
+        await runCmd('gdown', ['--fuzzy', url, '-O', WORK_DIR + '/']);
+        const files = fs.readdirSync(WORK_DIR).filter(f => !f.endsWith('.png') && !f.endsWith('.xml') && !f.endsWith('.srt'));
+        if (files.length > 0) return path.join(WORK_DIR, files[0]);
+    }
+
+    // 2. Direct HTTP / aria2c
+    try {
+        console.log('[DL] Trying aria2c for:', url);
+        await runCmd('aria2c', [
+            '-x', '16', '-s', '16', '-k', '1M',
+            '--check-certificate=false',
+            '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36',
+            '-d', WORK_DIR,
+            url
+        ]);
+        const files = fs.readdirSync(WORK_DIR).filter(f => !f.endsWith('.png') && !f.endsWith('.xml') && !f.endsWith('.srt'));
+        if (files.length > 0) {
+            const p = path.join(WORK_DIR, files[0]);
+            if (fs.statSync(p).size > 100000) return p;
+            fs.unlinkSync(p);
+        }
+    } catch (e) {
+        console.warn('[DL] aria2c failed, trying yt-dlp:', e.message);
+    }
+
+    // 3. yt-dlp fallback (supports streaming/embed/hoster links)
+    console.log('[DL] Trying yt-dlp for:', url);
+    await runCmd('yt-dlp', [
+        '--no-warnings',
+        '-f', 'bestvideo+bestaudio/best',
+        '--merge-output-format', 'mkv',
+        '-o', path.join(WORK_DIR, '%(title)s.%(ext)s'),
+        url
+    ]);
+    const files = fs.readdirSync(WORK_DIR).filter(f => !f.endsWith('.png') && !f.endsWith('.xml') && !f.endsWith('.srt'));
+    if (files.length === 0) throw new Error('Download failed: no output file produced');
+    return path.join(WORK_DIR, files[0]);
+}
+
+function scanSubtitleTextForDomains(text, extraDomains = []) {
+    const patterns = [
+        /https?:\/\/[^\s<>"]+/i,
+        /\bwww\.[a-z0-9-]+\.[a-z]{2,}/i,
+        /\b[a-z0-9-]+\.(?:com|net|org|xyz|top|info|bd|me|tv|io|cc|site|online|club|vip|live|pro|store|shop|app|dev|co)(?:\b|\s|$)/i,
+        /@[a-z0-9_]{4,}/i
+    ];
+    for (const d of extraDomains) {
+        if (d && typeof d === 'string' && d.trim()) {
+            const escaped = d.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            patterns.push(new RegExp(escaped, 'i'));
+        }
+    }
+    for (const rx of patterns) {
+        const m = text.match(rx);
+        if (m) return m[0];
+    }
+    return null;
+}
+
+function xmlEscape(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
+
+function fillVars(str, { fileName, siteName, resolution, year, language }) {
+    if (!str) return '';
+    return String(str)
+        .replace(/\{fileName\}/g, fileName || '')
+        .replace(/\{siteName\}/g, siteName || '')
+        .replace(/\{resolution\}/g, resolution || '')
+        .replace(/\{year\}/g, year || '')
+        .replace(/\{language\}/g, language || '');
+}
+
+function deriveFolderName(fileName) {
+    let base = path.basename(fileName, path.extname(fileName));
+    // Keep clean Movie Name (Year) or Series Name if possible
+    const yearMatch = base.match(/^(.+?)[.\s_-]*\(?((?:19|20)\d{2})\)?/);
+    if (yearMatch) {
+        const title = yearMatch[1].replace(/\./g, ' ').replace(/[_-]+/g, ' ').trim();
+        return `${title} (${yearMatch[2]})`;
+    }
+    return base.replace(/\./g, ' ').replace(/\s+/g, ' ').trim() || 'Remux Output';
+}
+
+async function ensureGDriveFolder(drive, parentId, folderName) {
+    const escaped = folderName.replace(/'/g, "\\'");
+    const q = parentId
+        ? `name='${escaped}' and '${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`
+        : `name='${escaped}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+    const list = await drive.files.list({
+        q,
+        fields: 'files(id,name,webViewLink)',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true
+    });
+    if (list.data.files && list.data.files.length > 0) {
+        return list.data.files[0];
+    }
+    const created = await drive.files.create({
+        requestBody: {
+            name: folderName,
+            mimeType: 'application/vnd.google-apps.folder',
+            ...(parentId ? { parents: [parentId] } : {})
+        },
+        fields: 'id,name,webViewLink',
+        supportsAllDrives: true
+    });
+    return created.data;
+}
+
+async function main() {
+    const startedAt = Date.now();
+    await report({ status: 'running', step: 'Fetching job configuration...' });
+
+    const jobRes = await axios.get(
+        `${CALLBACK_BASE}/api/github/worker/job/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
+        { timeout: 20000 }
+    );
+    const job = jobRes.data;
+
+    let posterPath = null;
+    if (job.hasPoster) {
+        posterPath = path.join(WORK_DIR, 'poster.png');
+        const pRes = await axios.get(
+            `${CALLBACK_BASE}/api/github/worker/poster/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
+            { responseType: 'arraybuffer', timeout: 30000 }
+        );
+        fs.writeFileSync(posterPath, Buffer.from(pRes.data));
+    }
+
+    await report({ status: 'downloading', step: 'Downloading source media...' });
+    const inputPath = await downloadInput(job.url, job.gdrive);
+    console.log('[INPUT]', inputPath);
+
+    await report({ status: 'scanning_subtitles', step: 'Inspecting & scanning subtitles for domains...' });
+    const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
+    const mkvInfo = JSON.parse(mkvJsonRaw);
+    const tracks = Array.isArray(mkvInfo.tracks) ? mkvInfo.tracks : [];
+
+    const videoTracks = tracks.filter(t => t.type === 'video');
+    const audioTracks = tracks.filter(t => t.type === 'audio');
+    const subTracks = tracks.filter(t => t.type === 'subtitles');
+
+    const subtitleReport = { kept: [], avoided: [] };
+    const cleanSubIds = [];
+
+    for (const sub of subTracks) {
+        const lang = sub.properties?.language || 'und';
+        const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
+        try {
+            await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:${sub.id}`, '-c:s', 'srt', tempSrt]);
+            const text = fs.existsSync(tempSrt) ? fs.readFileSync(tempSrt, 'utf8') : '';
+            const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || []);
+            if (matched) {
+                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
+                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain found: ${matched}`);
+            } else {
+                cleanSubIds.push(sub.id);
+                subtitleReport.kept.push({ id: sub.id, language: lang });
+                console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
+            }
+        } catch (e) {
+            // Bitmap subtitle (PGS/VobSub) or non-text: keep if cannot be text-scanned
+            cleanSubIds.push(sub.id);
+            subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
+        }
+    }
+
+    await report({ status: 'remuxing', step: 'Cleaning metadata & remuxing MKV...', subtitleReport });
+
+    const origBase = path.basename(inputPath, path.extname(inputPath));
+    const outName = job.customFileName
+        ? (job.customFileName.endsWith('.mkv') ? job.customFileName : `${job.customFileName}.mkv`)
+        : `${origBase}.mkv`;
+    const outputPath = path.join(WORK_DIR, outName);
+
+    const metaTpl = job.metadataTemplate || {};
+    const codecTpl = job.codecTemplate || {};
+    const siteName = metaTpl.siteName || 'MovieHubBD';
+    const baseNoExt = path.basename(outName, '.mkv');
+    const yearMatch = baseNoExt.match(/(19|20)\d{2}/);
+    const year = yearMatch ? yearMatch[0] : '';
+    const vDims = videoTracks[0]?.properties?.pixel_dimensions || '';
+    const resolution = vDims.includes('1920') ? '1080p' : vDims.includes('1280') ? '720p' : vDims.includes('3840') ? '2160p' : '';
+
+    const globalTitle = fillVars(metaTpl.globalTitle || '{fileName} | {siteName}', { fileName: baseNoExt, siteName, resolution, year });
+
+    const args = [
+        '-o', outputPath,
+        '--no-attachments',
+        '--no-global-tags',
+        '--title', globalTitle
+    ];
+
+    if (videoTracks.length > 0) {
+        args.push('--video-tracks', videoTracks.map(t => t.id).join(','));
+        for (const t of videoTracks) {
+            const lang = langDisplayName(t.properties?.language);
+            const cname = codecTpl.videoCodecName || fillVars(metaTpl.trackNames?.video || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
+            const finalName = codecTpl.videoCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
+            if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
+        }
+    }
+
+    if (audioTracks.length > 0) {
+        args.push('--audio-tracks', audioTracks.map(t => t.id).join(','));
+        for (const t of audioTracks) {
+            const lang = langDisplayName(t.properties?.language);
+            const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
+            const finalName = codecTpl.audioCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
+            if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
+        }
+    }
+
+    if (cleanSubIds.length > 0) {
+        args.push('--subtitle-tracks', cleanSubIds.join(','));
+        for (const t of subTracks.filter(s => cleanSubIds.includes(s.id))) {
+            const lang = langDisplayName(t.properties?.language);
+            const cname = codecTpl.subCodecName || fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
+            const finalName = codecTpl.subCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
+            if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
+        }
+    } else {
+        args.push('--no-subtitles');
+    }
+
+    // Build Matroska Global Tags XML (Description, Title, Encoded By, etc.)
+    const containerFields = Array.isArray(metaTpl.containerMetadata) ? metaTpl.containerMetadata : [];
+    const globalTagGroups = Array.isArray(metaTpl.globalTags) ? metaTpl.globalTags : [];
+    if (containerFields.length > 0 || globalTagGroups.length > 0) {
+        let xml = '<?xml version="1.0" encoding="UTF-8"?>\n<Tags>\n';
+        if (containerFields.length > 0) {
+            xml += '  <Tag>\n    <Targets />\n';
+            for (const f of containerFields) {
+                if (!f.key) continue;
+                const val = fillVars(f.value || '', { fileName: baseNoExt, siteName, resolution, year });
+                xml += `    <Simple><Name>${xmlEscape(f.key)}</Name><String>${xmlEscape(val)}</String></Simple>\n`;
+            }
+            xml += '  </Tag>\n';
+        }
+        for (const grp of globalTagGroups) {
+            xml += '  <Tag>\n    <Targets />\n';
+            for (const s of (grp.simple || [])) {
+                if (!s.name) continue;
+                const val = fillVars(s.string || '', { fileName: baseNoExt, siteName, resolution, year });
+                xml += `    <Simple><Name>${xmlEscape(s.name)}</Name><String>${xmlEscape(val)}</String></Simple>\n`;
+            }
+            xml += '  </Tag>\n';
+        }
+        xml += '</Tags>\n';
+        const tagsPath = path.join(WORK_DIR, 'tags.xml');
+        fs.writeFileSync(tagsPath, xml, 'utf8');
+        args.push('--global-tags', tagsPath);
+    }
+
+    if (posterPath && fs.existsSync(posterPath)) {
+        args.push('--attachment-name', 'cover.png', '--attachment-mime-type', 'image/png', '--attach-file', posterPath);
+    }
+
+    args.push(inputPath);
+    await runCmd('mkvmerge', args);
+
+    const outputSize = fs.statSync(outputPath).size;
+    await report({ status: 'uploading', step: 'Creating GDrive folder & uploading...' });
+
+    if (!job.gdrive?.connected) {
+        throw new Error('Google Drive is not connected in Settings');
+    }
+
+    const auth = getGDriveAuth(job.gdrive);
+    const drive = google.drive({ version: 'v3', auth });
+    const parentId = job.customFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
+    const folderName = deriveFolderName(outName);
+    const folder = await ensureGDriveFolder(drive, parentId, folderName);
+
+    const uploaded = await drive.files.create({
+        requestBody: {
+            name: outName,
+            parents: [folder.id]
+        },
+        media: {
+            mimeType: 'video/x-matroska',
+            body: fs.createReadStream(outputPath)
+        },
+        fields: 'id,name,webViewLink,size',
+        supportsAllDrives: true
+    });
+
+    // Make folder & file viewable by link
+    try {
+        await drive.permissions.create({ fileId: folder.id, requestBody: { role: 'reader', type: 'anyone' }, supportsAllDrives: true });
+        await drive.permissions.create({ fileId: uploaded.data.id, requestBody: { role: 'reader', type: 'anyone' }, supportsAllDrives: true });
+    } catch {}
+
+    const durationSec = Math.round((Date.now() - startedAt) / 1000);
+    await report({
+        status: 'completed',
+        step: 'Completed',
+        outputFileName: outName,
+        outputSize,
+        gdriveFolderId: folder.id,
+        gdriveFolderName: folder.name,
+        gdriveFolderUrl: folder.webViewLink || `https://drive.google.com/drive/folders/${folder.id}`,
+        gdriveFileId: uploaded.data.id,
+        gdriveFileUrl: uploaded.data.webViewLink || `https://drive.google.com/file/d/${uploaded.data.id}/view`,
+        subtitleReport,
+        durationSec
+    });
+    console.log('✅ Job completed in', durationSec, 's');
+}
+
+main().catch(async (err) => {
+    console.error('❌ Worker failed:', err);
+    await report({ status: 'failed', step: 'Failed', error: err.message || 'Worker error' });
+    process.exit(1);
+});
