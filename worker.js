@@ -385,7 +385,7 @@ async function main() {
 
     const auth = getGDriveAuth(job.gdrive);
     const drive = google.drive({ version: 'v3', auth });
-    const parentId = job.customFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
+    const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
     const folderName = deriveFolderName(outName);
     const folder = await ensureGDriveFolder(drive, parentId, folderName);
 
