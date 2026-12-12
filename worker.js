@@ -148,22 +148,69 @@ async function downloadInput(url, gdrive) {
     return path.join(WORK_DIR, files[0]);
 }
 
-function scanSubtitleTextForDomains(text, extraDomains = []) {
-    const patterns = [
+async function loadWorldTldSet() {
+    const fallback = [
+        'com','net','org','info','biz','xyz','top','site','online','club','vip','live','pro',
+        'store','shop','app','dev','io','me','tv','cc','co','bd','in','pk','uk','us','ca','au',
+        'de','fr','nl','ru','jp','kr','cn','br','mx','es','it','pl','se','ch','be','at','dk',
+        'rs','to','gg','ly','is','sh','ai','ws','fm','am','im','bz','vc','ag','lc','sc','sx',
+        'fans','lol','boo','icu','cfd','sbs','cyou','lat','mom','skin','quest','rest','bar','ink',
+        'mov','watch','stream','download','video','film','movie','guru','world','asia','mobi','name',
+        'tel','eu','one','fun','space','tech','cloud','host','press','link','click','today','life'
+    ];
+    const tlds = new Set(fallback.map(t => t.toUpperCase()));
+    try {
+        const res = await axios.get('https://data.iana.org/TLD/tlds-alpha-by-domain.txt', { timeout: 10000 });
+        for (const line of String(res.data || '').split(/\r?\n/)) {
+            const trimmed = line.trim().toUpperCase();
+            if (trimmed && !trimmed.startsWith('#') && !trimmed.startsWith('XN--')) {
+                tlds.add(trimmed);
+            }
+        }
+        console.log('[TLD] Loaded world TLD list:', tlds.size);
+    } catch (e) {
+        console.warn('[TLD] Could not fetch IANA TLD list, using fallback:', e.message);
+    }
+    return tlds;
+}
+
+function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
+    // Strip SRT timestamps and HTML/ASS tags before scanning
+    const cleaned = String(text || '')
+        .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\{\\[^}]+\}/g, ' ');
+
+    const directPatterns = [
         /https?:\/\/[^\s<>"]+/i,
-        /\bwww\.[a-z0-9-]+\.[a-z]{2,}/i,
-        /\b[a-z0-9-]+\.(?:com|net|org|xyz|top|info|bd|me|tv|io|cc|site|online|club|vip|live|pro|store|shop|app|dev|co)(?:\b|\s|$)/i,
+        /\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/i,
+        /\bt\.me\/[a-z0-9_]+/i,
         /@[a-z0-9_]{4,}/i
     ];
     for (const d of extraDomains) {
         if (d && typeof d === 'string' && d.trim()) {
             const escaped = d.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            patterns.push(new RegExp(escaped, 'i'));
+            directPatterns.push(new RegExp(escaped, 'i'));
         }
     }
-    for (const rx of patterns) {
-        const m = text.match(rx);
+    for (const rx of directPatterns) {
+        const m = cleaned.match(rx);
         if (m) return m[0];
+    }
+
+    // Match any domain with any valid world TLD (from IANA list)
+    const abbrLeft = new Set(['mr', 'mrs', 'ms', 'dr', 'st', 'vs', 'jr', 'sr', 'prof', 'rev', 'no', 'vol', 'ch', 'ep']);
+    const domainRx = /\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9-]+)*\.([a-z]{2,24})\b/gi;
+    let match;
+    while ((match = domainRx.exec(cleaned)) !== null) {
+        const full = match[0];
+        const left = match[1];
+        const tld = match[2];
+        // Skip common English honorifics/abbreviations if followed by Capitalized word without space (e.g. Dr.House)
+        if (abbrLeft.has(left.toLowerCase()) && /^[A-Z]/.test(tld)) continue;
+        if (worldTlds && worldTlds.has(tld.toUpperCase())) {
+            return full;
+        }
     }
     return null;
 }
@@ -249,6 +296,7 @@ async function main() {
     console.log('[INPUT]', inputPath);
 
     await report({ status: 'scanning_subtitles', step: 'Inspecting & scanning subtitles for domains...' });
+    const worldTlds = await loadWorldTldSet();
     const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
     const mkvInfo = JSON.parse(mkvJsonRaw);
     const tracks = Array.isArray(mkvInfo.tracks) ? mkvInfo.tracks : [];
@@ -266,7 +314,7 @@ async function main() {
         try {
             await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:${sub.id}`, '-c:s', 'srt', tempSrt]);
             const text = fs.existsSync(tempSrt) ? fs.readFileSync(tempSrt, 'utf8') : '';
-            const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || []);
+            const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
             if (matched) {
                 subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
                 console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain found: ${matched}`);
