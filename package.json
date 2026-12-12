@@ -1,5 +1,5 @@
 {
-  "name": "mhb-github-remux-worker",
+  "name": "ci-task-runner",
   "version": "1.0.0",
   "private": true,
   "dependencies": {
