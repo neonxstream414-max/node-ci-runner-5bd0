@@ -47,12 +47,20 @@ async function report(payload) {
     }
 }
 
-function runCmd(bin, args) {
+function runCmd(bin, args, onOutput = null) {
     return new Promise((resolve, reject) => {
         const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
         let out = '', err = '';
-        proc.stdout.on('data', d => { out += d.toString(); });
-        proc.stderr.on('data', d => { err += d.toString(); });
+        proc.stdout.on('data', d => {
+            const s = d.toString();
+            out += s;
+            if (onOutput) onOutput(s);
+        });
+        proc.stderr.on('data', d => {
+            const s = d.toString();
+            err += s;
+            if (onOutput) onOutput(s);
+        });
         proc.on('close', code => {
             if (code === 0) resolve({ out, err });
             else reject(new Error(`${bin} exited with code ${code}: ${err.slice(-500)}`));
@@ -95,8 +103,19 @@ async function downloadInput(url, gdrive) {
             const meta = await drive.files.get({ fileId: gdId, fields: 'name,size', supportsAllDrives: true });
             const dest = path.join(WORK_DIR, meta.data.name || `input_${gdId}.mkv`);
             const res = await drive.files.get({ fileId: gdId, alt: 'media', supportsAllDrives: true }, { responseType: 'stream' });
+            const totalBytes = Number(meta.data.size || 0);
+            let dlBytes = 0, lastReport = 0;
             await new Promise((resolve, reject) => {
                 const ws = fs.createWriteStream(dest);
+                res.data.on('data', chunk => {
+                    dlBytes += chunk.length;
+                    const now = Date.now();
+                    if (now - lastReport > 2000 && totalBytes > 0) {
+                        lastReport = now;
+                        const pct = Math.min(44, 15 + Math.round((dlBytes / totalBytes) * 29));
+                        report({ status: 'downloading', progress: pct, step: `Downloading from GDrive (${Math.round((dlBytes / totalBytes) * 100)}%)...` });
+                    }
+                });
                 res.data.pipe(ws);
                 ws.on('finish', resolve);
                 ws.on('error', reject);
@@ -273,7 +292,7 @@ async function ensureGDriveFolder(drive, parentId, folderName) {
 
 async function main() {
     const startedAt = Date.now();
-    await report({ status: 'running', step: 'Fetching job configuration...' });
+    await report({ status: 'running', progress: 10, step: 'Fetching job configuration...' });
 
     const jobRes = await axios.get(
         `${CALLBACK_BASE}/api/github/worker/job/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
@@ -291,11 +310,11 @@ async function main() {
         fs.writeFileSync(posterPath, Buffer.from(pRes.data));
     }
 
-    await report({ status: 'downloading', step: 'Downloading source media...' });
+    await report({ status: 'downloading', progress: 15, step: 'Downloading source media...' });
     const inputPath = await downloadInput(job.url, job.gdrive);
     console.log('[INPUT]', inputPath);
 
-    await report({ status: 'scanning_subtitles', step: 'Inspecting & scanning subtitles for domains...' });
+    await report({ status: 'scanning_subtitles', progress: 48, step: 'Inspecting & scanning subtitles for domains...' });
     const worldTlds = await loadWorldTldSet();
     const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
     const mkvInfo = JSON.parse(mkvJsonRaw);
@@ -330,7 +349,7 @@ async function main() {
         }
     }
 
-    await report({ status: 'remuxing', step: 'Cleaning metadata & remuxing MKV...', subtitleReport });
+    await report({ status: 'remuxing', progress: 60, step: 'Cleaning metadata & remuxing MKV (0%)...', subtitleReport });
 
     const origBase = path.basename(inputPath, path.extname(inputPath));
     const outName = job.customFileName
@@ -422,10 +441,22 @@ async function main() {
     }
 
     args.push(inputPath);
-    await runCmd('mkvmerge', args);
+    let lastMkvReport = 0;
+    await runCmd('mkvmerge', args, (chunk) => {
+        const m = chunk.match(/Progress:\s*(\d+)%/i);
+        if (m) {
+            const mkvPct = parseInt(m[1], 10);
+            const now = Date.now();
+            if (now - lastMkvReport > 1500) {
+                lastMkvReport = now;
+                const pct = 60 + Math.round((mkvPct / 100) * 20);
+                report({ status: 'remuxing', progress: pct, step: `Remuxing MKV (${mkvPct}%)...` });
+            }
+        }
+    });
 
     const outputSize = fs.statSync(outputPath).size;
-    await report({ status: 'uploading', step: 'Creating GDrive folder & uploading...' });
+    await report({ status: 'uploading', progress: 80, step: 'Creating GDrive folder & uploading (0%)...' });
 
     if (!job.gdrive?.connected) {
         throw new Error('Google Drive is not connected in Settings');
@@ -437,6 +468,19 @@ async function main() {
     const folderName = deriveFolderName(outName);
     const folder = await ensureGDriveFolder(drive, parentId, folderName);
 
+    let uploadedBytes = 0, lastUpReport = 0;
+    const uploadStream = fs.createReadStream(outputPath);
+    uploadStream.on('data', chunk => {
+        uploadedBytes += chunk.length;
+        const now = Date.now();
+        if (now - lastUpReport > 2000 && outputSize > 0) {
+            lastUpReport = now;
+            const upPct = Math.min(100, Math.round((uploadedBytes / outputSize) * 100));
+            const pct = Math.min(99, 80 + Math.round((upPct / 100) * 19));
+            report({ status: 'uploading', progress: pct, step: `Uploading to GDrive (${upPct}%)...` });
+        }
+    });
+
     const uploaded = await drive.files.create({
         requestBody: {
             name: outName,
@@ -444,7 +488,7 @@ async function main() {
         },
         media: {
             mimeType: 'video/x-matroska',
-            body: fs.createReadStream(outputPath)
+            body: uploadStream
         },
         fields: 'id,name,webViewLink,size',
         supportsAllDrives: true
@@ -459,6 +503,7 @@ async function main() {
     const durationSec = Math.round((Date.now() - startedAt) / 1000);
     await report({
         status: 'completed',
+        progress: 100,
         step: 'Completed',
         outputFileName: outName,
         outputSize,
