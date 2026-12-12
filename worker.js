@@ -253,15 +253,169 @@ function fillVars(str, { fileName, siteName, resolution, year, language }) {
         .replace(/\{language\}/g, language || '');
 }
 
-function deriveFolderName(fileName) {
+function deriveFolderName(fileName, cleanTitleYear = null) {
+    if (cleanTitleYear && cleanTitleYear.title) {
+        const seriesBase = cleanTitleYear.title.replace(/\s+S\d{1,2}E\d{1,3}.*$/i, '').trim();
+        return cleanTitleYear.year ? `${seriesBase} (${cleanTitleYear.year})` : seriesBase;
+    }
     let base = path.basename(fileName, path.extname(fileName));
-    // Keep clean Movie Name (Year) or Series Name if possible
     const yearMatch = base.match(/^(.+?)[.\s_-]*\(?((?:19|20)\d{2})\)?/);
     if (yearMatch) {
         const title = yearMatch[1].replace(/\./g, ' ').replace(/[_-]+/g, ' ').trim();
         return `${title} (${yearMatch[2]})`;
     }
     return base.replace(/\./g, ' ').replace(/\s+/g, ' ').trim() || 'Remux Output';
+}
+
+function parseTitleAndYear(origBase) {
+    let s = String(origBase || '')
+        // Strip leading [site.com] or www.site.com -
+        .replace(/^(?:\[[^\]]+\]|(?:www\.)?[a-z0-9-]+\.[a-z]{2,15})\s*[-_–—]*\s*/i, '')
+        // Strip trailing @handle or -Group.tld
+        .replace(/@[a-z0-9_]+/gi, ' ')
+        .replace(/\s+/g, ' ');
+
+    // Find year (19xx or 20xx)
+    const yearMatch = s.match(/(?:^|[.\s_(-])((?:19|20)\d{2})(?:$|[.\s_)-])/);
+    const year = yearMatch ? yearMatch[1] : '';
+
+    // Take everything before the year (or before first technical/resolution token if no year)
+    let titlePart = s;
+    if (yearMatch && yearMatch.index !== undefined) {
+        titlePart = s.slice(0, yearMatch.index);
+    } else {
+        const techMatch = s.match(/[.\s_-](?:2160p|1080p|720p|480p|360p|WEB-?DL|BluRay|HDRip|WEBRip|x264|x265|HEVC|H\.?264|H\.?265|Dual[.\s_-]?Audio)/i);
+        if (techMatch && techMatch.index !== undefined) {
+            titlePart = s.slice(0, techMatch.index);
+        }
+    }
+
+    // Preserve S01E01 if it was after year
+    const epMatch = s.match(/\b(S\d{1,2}E\d{1,3})\b/i);
+    let title = titlePart
+        .replace(/\./g, ' ')
+        .replace(/_/g, ' ')
+        .replace(/[\[\]()]/g, ' ')
+        .replace(/\s+-\s*$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (epMatch && !new RegExp(epMatch[1], 'i').test(title)) {
+        title = `${title} ${epMatch[1].toUpperCase()}`.trim();
+    }
+
+    return { title: title || origBase.replace(/\./g, ' ').trim(), year };
+}
+
+function detectPlatformAndSource(origBase) {
+    const platforms = [
+        { rx: /\bAMZN\b/i, tag: 'AMZN' },
+        { rx: /\b(?:NF|NETFLIX)\b/i, tag: 'NF' },
+        { rx: /\b(?:DSNP|HOTSTAR|HS)\b/i, tag: 'DSNP' },
+        { rx: /\bZEE5\b/i, tag: 'ZEE5' },
+        { rx: /\b(?:SONY|SONYLIV)\b/i, tag: 'SonyLIV' },
+        { rx: /\b(?:JC|JIOCINEMA)\b/i, tag: 'JC' },
+        { rx: /\b(?:ATVP|APPLETV)\b/i, tag: 'ATVP' },
+        { rx: /\b(?:HBO|HMAX|MAX)\b/i, tag: 'MAX' },
+        { rx: /\bHULU\b/i, tag: 'HULU' },
+        { rx: /\bBONGO\b/i, tag: 'Bongo' },
+        { rx: /\bCHORKI\b/i, tag: 'Chorki' },
+        { rx: /\bHOICHOI\b/i, tag: 'Hoichoi' }
+    ];
+    const sources = [
+        { rx: /\bWEB-?DL\b/i, tag: 'WEB-DL' },
+        { rx: /\bWEB-?Rip\b/i, tag: 'WEBRip' },
+        { rx: /\bBlu-?Ray\b/i, tag: 'BluRay' },
+        { rx: /\bHDRip\b/i, tag: 'HDRip' },
+        { rx: /\bDVDRip\b/i, tag: 'DVDRip' },
+        { rx: /\bHDTC\b/i, tag: 'HDTC' },
+        { rx: /\bCAMRip\b/i, tag: 'CAMRip' }
+    ];
+    const plat = platforms.find(p => p.rx.test(origBase))?.tag || '';
+    const src = sources.find(s => s.rx.test(origBase))?.tag || (plat ? 'WEB-DL' : '');
+    return [plat, src].filter(Boolean).join(' ');
+}
+
+function detectAudioCodecTag(audioTracks, origBase) {
+    const a0 = audioTracks[0];
+    const codecRaw = String(a0?.codec || a0?.properties?.codec_id || '').toUpperCase();
+    const ch = Number(a0?.properties?.audio_channels || 0);
+    const chSuffix = ch >= 8 ? '7.1' : ch >= 6 ? '5.1' : ch === 2 ? '2.0' : '';
+
+    if (codecRaw.includes('E-AC-3') || codecRaw.includes('EAC3')) return `DDP${chSuffix || '5.1'}`;
+    if (codecRaw.includes('AC-3') || codecRaw.includes('AC3')) return `DD${chSuffix || '5.1'}`;
+    if (codecRaw.includes('TRUEHD')) return 'TrueHD';
+    if (codecRaw.includes('DTS')) return 'DTS';
+    if (codecRaw.includes('AAC')) return 'AAC';
+    if (codecRaw.includes('OPUS')) return 'Opus';
+    if (codecRaw.includes('FLAC')) return 'FLAC';
+
+    const m = origBase.match(/\b(DDP5\.1|DDP2\.0|DD5\.1|DD2\.0|AAC|DTS|TrueHD|Atmos)\b/i);
+    return m ? m[1] : '';
+}
+
+function detectVideoCodecTag(videoTracks, origBase) {
+    const v0 = videoTracks[0];
+    const codecRaw = String(v0?.codec || v0?.properties?.codec_id || '').toUpperCase();
+    if (codecRaw.includes('HEVC') || codecRaw.includes('H.265') || codecRaw.includes('MPEGH')) return 'x265';
+    if (codecRaw.includes('AVC') || codecRaw.includes('H.264')) return 'x264';
+    if (codecRaw.includes('AV1')) return 'AV1';
+    if (/\b(?:x265|HEVC|H\.?265)\b/i.test(origBase)) return 'x265';
+    if (/\b(?:x264|H\.?264|AVC)\b/i.test(origBase)) return 'x264';
+    return '';
+}
+
+function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix }) {
+    const { title, year } = parseTitleAndYear(origBase);
+
+    // Resolution from real video stream dimensions (with filename fallback)
+    const dims = String(videoTracks[0]?.properties?.pixel_dimensions || '');
+    const w = parseInt(dims.split('x')[0] || '0', 10);
+    let resolution = '';
+    if (w >= 3800) resolution = '2160p';
+    else if (w >= 1900) resolution = '1080p';
+    else if (w >= 1260) resolution = '720p';
+    else if (w > 0) resolution = '480p';
+    else {
+        const rm = origBase.match(/\b(2160p|1080p|720p|480p|360p)\b/i);
+        if (rm) resolution = rm[1].toLowerCase();
+    }
+
+    // Audio languages from real audio tracks
+    const langs = [];
+    for (const a of audioTracks) {
+        const name = langDisplayName(a.properties?.language);
+        if (name && !langs.includes(name)) langs.push(name);
+    }
+    let audioPart = '';
+    if (langs.length === 1) audioPart = langs[0];
+    else if (langs.length === 2) audioPart = `Dual Audio [${langs.join(' + ')}]`;
+    else if (langs.length >= 3) audioPart = `Multi Audio [${langs.join(' + ')}]`;
+
+    const platformSource = detectPlatformAndSource(origBase);
+    const audioCodec = detectAudioCodecTag(audioTracks, origBase);
+    const videoCodec = detectVideoCodecTag(videoTracks, origBase);
+    const subTag = cleanSubCount > 0 ? 'ESub' : '';
+
+    const core = [
+        title,
+        year ? `(${year})` : '',
+        audioPart,
+        resolution,
+        platformSource,
+        audioCodec,
+        videoCodec,
+        subTag
+    ].filter(Boolean).join(' ');
+
+    const finalBase = prefix ? `${prefix} - ${core}` : core;
+    const safeName = finalBase.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+    return {
+        outName: `${safeName}.mkv`,
+        titleYear: { title, year },
+        resolution,
+        year
+    };
 }
 
 async function ensureGDriveFolder(drive, parentId, folderName) {
@@ -352,19 +506,24 @@ async function main() {
     await report({ status: 'remuxing', progress: 60, step: 'Cleaning metadata & remuxing MKV (0%)...', subtitleReport });
 
     const origBase = path.basename(inputPath, path.extname(inputPath));
+    const smart = buildSmartFilename({
+        origBase,
+        videoTracks,
+        audioTracks,
+        cleanSubCount: cleanSubIds.length,
+        prefix: job.filenamePrefix || ''
+    });
     const outName = job.customFileName
         ? (job.customFileName.endsWith('.mkv') ? job.customFileName : `${job.customFileName}.mkv`)
-        : `${origBase}.mkv`;
+        : smart.outName;
     const outputPath = path.join(WORK_DIR, outName);
 
     const metaTpl = job.metadataTemplate || {};
     const codecTpl = job.codecTemplate || {};
     const siteName = metaTpl.siteName || '';
     const baseNoExt = path.basename(outName, '.mkv');
-    const yearMatch = baseNoExt.match(/(19|20)\d{2}/);
-    const year = yearMatch ? yearMatch[0] : '';
-    const vDims = videoTracks[0]?.properties?.pixel_dimensions || '';
-    const resolution = vDims.includes('1920') ? '1080p' : vDims.includes('1280') ? '720p' : vDims.includes('3840') ? '2160p' : '';
+    const year = smart.year || '';
+    const resolution = smart.resolution || '';
 
     const globalTitle = fillVars(metaTpl.globalTitle || '{fileName} | {siteName}', { fileName: baseNoExt, siteName, resolution, year });
 
@@ -465,7 +624,7 @@ async function main() {
     const auth = getGDriveAuth(job.gdrive);
     const drive = google.drive({ version: 'v3', auth });
     const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
-    const folderName = deriveFolderName(outName);
+    const folderName = deriveFolderName(outName, job.customFileName ? null : smart.titleYear);
     const folder = await ensureGDriveFolder(drive, parentId, folderName);
 
     let uploadedBytes = 0, lastUpReport = 0;
