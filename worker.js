@@ -708,11 +708,16 @@ async function main() {
 
     const auth = getGDriveAuth(job.gdrive);
     const drive = google.drive({ version: 'v3', auth });
-    let folder;
+    let folder = null;
     if (job.existingFolderId) {
-        const fRes = await drive.files.get({ fileId: job.existingFolderId, fields: 'id,name,webViewLink', supportsAllDrives: true });
-        folder = fRes.data;
-    } else {
+        try {
+            const fRes = await drive.files.get({ fileId: job.existingFolderId, fields: 'id,name,webViewLink', supportsAllDrives: true });
+            folder = fRes.data;
+        } catch (e) {
+            console.warn('[GDRIVE] existingFolderId not accessible, creating own folder:', e.message);
+        }
+    }
+    if (!folder) {
         const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
         const folderName = deriveFolderName(outName, job.customFileName ? null : smart.titleYear);
         folder = await ensureGDriveFolder(drive, parentId, folderName);
