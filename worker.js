@@ -484,18 +484,17 @@ async function main() {
     const audioTracks = tracks.filter(t => t.type === 'audio');
     const subTracks = tracks.filter(t => t.type === 'subtitles');
 
-    // Detect real source height (e.g., 2160, 1080, 720, 480)
+    // Detect real source resolution (handle Cinemascope e.g. 1920x800 = 1080p, 1280x534 = 720p)
     const dimsStr = String(videoTracks[0]?.properties?.pixel_dimensions || '');
     const dimParts = dimsStr.split('x');
     const sourceWidth = parseInt(dimParts[0] || '0', 10);
-    let sourceHeight = parseInt(dimParts[1] || '0', 10);
-    if (!sourceHeight && sourceWidth) {
-        if (sourceWidth >= 3800) sourceHeight = 2160;
-        else if (sourceWidth >= 2500) sourceHeight = 1440;
-        else if (sourceWidth >= 1900) sourceHeight = 1080;
-        else if (sourceWidth >= 1260) sourceHeight = 720;
-        else sourceHeight = 480;
-    }
+    const rawHeight = parseInt(dimParts[1] || '0', 10);
+    let sourceHeight = rawHeight;
+    if (sourceWidth >= 3800 || rawHeight >= 2000) sourceHeight = 2160;
+    else if (sourceWidth >= 2500 || rawHeight >= 1400) sourceHeight = 1440;
+    else if (sourceWidth >= 1900 || rawHeight >= 1000) sourceHeight = 1080;
+    else if (sourceWidth >= 1260 || rawHeight >= 700) sourceHeight = 720;
+    else if (sourceWidth > 0 || rawHeight > 0) sourceHeight = 480;
 
     const subtitleReport = { kept: [], avoided: [] };
     const cleanSubIds = [];
