@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg mkvtoolnix aria2 python3-pip
-          pip3 install -q yt-dlp gdown
+          pip3 install -q yt-dlp gdown faster-whisper
 
       - name: Install Node dependencies
         run: npm install --omit=dev
