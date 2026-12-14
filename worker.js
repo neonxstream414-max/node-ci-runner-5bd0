@@ -805,9 +805,18 @@ async function main() {
 
     if (effectiveAudioTracks.length > 0) {
         args.push('--audio-tracks', effectiveAudioTracks.map(t => t.id).join(','));
+        const hindiTrack = effectiveAudioTracks.find(t => {
+            const iso = String(t.properties?.language || '').toLowerCase();
+            const tn = String(t.properties?.track_name || '');
+            return iso === 'hin' || iso === 'hi' || /\b(?:hindi|hin)\b/i.test(tn);
+        });
         for (const t of effectiveAudioTracks) {
             const iso = t.properties?.language;
             if (iso && iso !== 'und') args.push('--language', `${t.id}:${iso}`);
+            if (hindiTrack) {
+                const isHin = t.id === hindiTrack.id;
+                args.push('--default-track', `${t.id}:${isHin ? 'yes' : 'no'}`, '--forced-track', `${t.id}:${isHin ? 'yes' : 'no'}`);
+            }
             const lang = langDisplayName(iso);
             const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.audioCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
