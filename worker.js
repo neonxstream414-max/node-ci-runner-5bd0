@@ -263,10 +263,12 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
 async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
     const clipPath = path.join(WORK_DIR, `clip_${audioIdx}.wav`);
     const pyPath = path.join(WORK_DIR, 'detect_lang.py');
-    const ss = durationSec > 1200 ? 900 : Math.max(30, Math.floor(durationSec * 0.25));
+    const offsets = durationSec > 2600
+        ? [900, 1500, 2400]
+        : durationSec > 600
+            ? [Math.floor(durationSec * 0.25), Math.floor(durationSec * 0.45), Math.floor(durationSec * 0.65)]
+            : [Math.max(5, Math.floor(durationSec * 0.2)), Math.max(10, Math.floor(durationSec * 0.5))];
     try {
-        await runCmd('ffmpeg', ['-y', '-v', 'error', '-ss', String(ss), '-t', '25', '-i', inputPath, '-map', `0:a:${audioIdx}`, '-ac', '1', '-ar', '16000', '-f', 'wav', clipPath]);
-        if (!fs.existsSync(clipPath) || fs.statSync(clipPath).size < 10000) return '';
         const pyCode = [
             'import sys',
             'from faster_whisper import WhisperModel',
@@ -275,13 +277,20 @@ async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
             'print(f"{info.language}:{info.language_probability:.3f}")'
         ].join('\n');
         fs.writeFileSync(pyPath, pyCode, 'utf8');
-        const { out } = await runCmd('python3', [pyPath, clipPath]);
-        const [code, probStr] = String(out || '').trim().split(':');
-        const prob = parseFloat(probStr || '0');
-        console.log(`[WHISPER] Audio #${audioIdx} -> ${code} (prob=${prob})`);
-        if (prob < 0.60) return '';
         const isoMap = { hi: 'hin', en: 'eng', bn: 'ben', ta: 'tam', te: 'tel', ml: 'mal', kn: 'kan', pa: 'pan', mr: 'mar', gu: 'guj', ko: 'kor', ja: 'jpn', zh: 'chi', es: 'spa', fr: 'fre', ru: 'rus', ar: 'ara' };
-        return isoMap[code] || '';
+        for (const ss of offsets) {
+            try { if (fs.existsSync(clipPath)) fs.unlinkSync(clipPath); } catch {}
+            await runCmd('ffmpeg', ['-y', '-v', 'error', '-ss', String(ss), '-t', '25', '-i', inputPath, '-map', `0:a:${audioIdx}`, '-ac', '1', '-ar', '16000', '-f', 'wav', clipPath]);
+            if (!fs.existsSync(clipPath) || fs.statSync(clipPath).size < 10000) continue;
+            const { out } = await runCmd('python3', [pyPath, clipPath]);
+            const [code, probStr] = String(out || '').trim().split(':');
+            const prob = parseFloat(probStr || '0');
+            console.log(`[WHISPER] Audio #${audioIdx} @${ss}s -> ${code} (prob=${prob})`);
+            if (prob >= 0.70 && isoMap[code]) {
+                return isoMap[code];
+            }
+        }
+        return '';
     } catch (e) {
         console.warn(`[WHISPER] Skipped #${audioIdx}:`, e.message);
         return '';
