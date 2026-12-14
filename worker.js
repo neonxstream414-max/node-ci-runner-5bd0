@@ -597,7 +597,7 @@ async function main() {
         } catch {}
     };
 
-    const processMediaItem = async (itemUrl, itemCustomName, folderOverrideId, hintAudioPart, itemIdx, totalItems) => {
+    const processMediaItem = async (itemUrl, itemCustomName, folderOverrideId, hintAudioPart, itemIdx, totalItems, itemSourceMeta = null) => {
         cleanWorkDirForNext();
         const itemStartedAt = Date.now();
         const prefixTag = totalItems > 1 ? `[${itemIdx + 1}/${totalItems}] ` : '';
@@ -1061,6 +1061,7 @@ async function main() {
     return {
         outputFileName: outName,
         sourceFileName: path.basename(inputPath),
+        sourceMeta: itemSourceMeta || null,
         outputSize,
         sourceHeight,
         gdriveFolderId: folder.id,
@@ -1083,7 +1084,7 @@ async function main() {
             const ml = job.multiLinks[i];
             if (!ml || !ml.url) continue;
             try {
-                const res = await processMediaItem(ml.url, ml.customFileName || '', sharedFolderId, sharedAudioPart, i, job.multiLinks.length);
+                const res = await processMediaItem(ml.url, ml.customFileName || '', sharedFolderId, sharedAudioPart, i, job.multiLinks.length, ml.sourceMeta || null);
                 sharedFolderId = res.gdriveFolderId || sharedFolderId;
                 if (!sharedAudioPart && res.audioPart) sharedAudioPart = res.audioPart;
                 completedCount++;
@@ -1106,7 +1107,7 @@ async function main() {
         });
         console.log('✅ Multi-link folder completed in', totalDurationSec, 's');
     } else {
-        const res = await processMediaItem(job.url, job.customFileName, job.existingFolderId, job.hintAudioPart || '', 0, 1);
+        const res = await processMediaItem(job.url, job.customFileName, job.existingFolderId, job.hintAudioPart || '', 0, 1, job.sourceMeta || null);
         const durationSec = Math.round((Date.now() - startedAt) / 1000);
         await report({
             status: 'completed',
