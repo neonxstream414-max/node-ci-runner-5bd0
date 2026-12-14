@@ -245,7 +245,7 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
 
 function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     const blocks = String(srtText || '').replace(/\r\n/g, '\n').trim().split(/\n\s*\n+/);
-    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|visit\s+our|subtitles?\s+by|synced\s+by|encoded\s+by)\b/i;
+    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|official\s+telegram|visit\s+(?:us|our)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
     const kept = [];
     const removedSamples = [];
     for (const blk of blocks) {
@@ -437,8 +437,14 @@ function detectVideoCodecTag(videoTracks, origBase) {
     return '';
 }
 
-function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '' }) {
-    const { title, year } = parseTitleAndYear(origBase);
+function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '', tmdbMeta = null }) {
+    let { title, year } = parseTitleAndYear(origBase);
+    if ((!title || /^[0-9a-f]{16,}$/i.test(title.replace(/\s+/g, '')) || /^video$/i.test(title)) && tmdbMeta?.title) {
+        title = String(tmdbMeta.title).trim();
+    }
+    if (!year && (tmdbMeta?.year || tmdbMeta?.release_date)) {
+        year = String(tmdbMeta.year || String(tmdbMeta.release_date).slice(0, 4)).trim();
+    }
 
     // Resolution from real video stream dimensions (with filename fallback)
     const dims = String(videoTracks[0]?.properties?.pixel_dimensions || '');
@@ -630,15 +636,34 @@ async function main() {
 
     // 3-Step Audio 'und' Language Detection (tag -> track_name -> faster-whisper tiny 25s clip)
     const movDurationSec = Math.round(Number(mkvInfo?.container?.properties?.duration || 0) / 1e9) || 0;
+    const trackNameLangMap = [
+        [/\b(?:hindi|hin)\b/i, 'hin'],
+        [/\b(?:english|eng)\b/i, 'eng'],
+        [/\b(?:bengali|bangla|ben)\b/i, 'ben'],
+        [/\b(?:tamil|tam)\b/i, 'tam'],
+        [/\b(?:telugu|tel)\b/i, 'tel'],
+        [/\b(?:malayalam|mal)\b/i, 'mal'],
+        [/\b(?:kannada|kan)\b/i, 'kan'],
+        [/\b(?:punjabi|pan)\b/i, 'pan'],
+        [/\b(?:korean|kor)\b/i, 'kor'],
+        [/\b(?:japanese|jpn)\b/i, 'jpn'],
+    ];
     for (let aIdx = 0; aIdx < audioTracks.length; aIdx++) {
         const at = audioTracks[aIdx];
         const curLang = String(at.properties?.language || '').toLowerCase();
         const tName = String(at.properties?.track_name || '');
-        if ((!curLang || curLang === 'und') && !/\b(?:hindi|english|bengali|tamil|telugu|malayalam|kannada|punjabi|korean|japanese|hin|eng|ben|tam|tel)\b/i.test(tName)) {
-            const detected = await detectAudioLangWithWhisper(inputPath, aIdx, movDurationSec);
-            if (detected) {
+        if (!curLang || curLang === 'und') {
+            const matchedFromName = trackNameLangMap.find(([rx]) => rx.test(tName));
+            if (matchedFromName) {
                 at.properties = at.properties || {};
-                at.properties.language = detected;
+                at.properties.language = matchedFromName[1];
+                console.log(`[AUDIO] #${aIdx} inferred from track_name "${tName}" -> ${matchedFromName[1]}`);
+            } else {
+                const detected = await detectAudioLangWithWhisper(inputPath, aIdx, movDurationSec);
+                if (detected) {
+                    at.properties = at.properties || {};
+                    at.properties.language = detected;
+                }
             }
         }
     }
@@ -669,20 +694,20 @@ async function main() {
             }
             if (text) {
                 const { total, kept, removedSamples } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
-                if (total <= 25 && removedSamples.length > 0) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Spam/Promo track', matchedSample: removedSamples[0] });
-                    console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues) — ${removedSamples[0]}`);
+                const promoRatio = removedSamples.length / Math.max(1, total);
+                const isSpamTrack = removedSamples.length > 0 && (total <= 60 || kept.length < 80 || promoRatio > 0.25);
+                if (isSpamTrack) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0] });
+                    console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues, ${kept.length} clean) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
-                    if (kept.length >= 10) {
-                        const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
-                        fs.writeFileSync(cleanPath, kept.join('\n\n') + '\n', 'utf8');
-                        cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
-                        subtitleReport.kept.push({ id: sub.id, language: lang, note: `cleaned (${removedSamples.length} promo cues removed)` });
-                        console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
-                    } else {
-                        subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Promo-only track', matchedSample: removedSamples[0] });
-                        console.log(`[SUB] Avoiding #${sub.id} (${lang}) — too few clean cues (${kept.length})`);
-                    }
+                    const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
+                    fs.writeFileSync(cleanPath, kept.join('\n\n') + '\n', 'utf8');
+                    cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
+                    subtitleReport.kept.push({ id: sub.id, language: lang, note: `cleaned (${removedSamples.length} promo cues removed)` });
+                    console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
+                } else if (trackMatch && total <= 60) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Short track with promo name', matchedSample: trackMatch });
+                    console.log(`[SUB] Avoiding short track #${sub.id} (${lang}, ${total} cues) — ${trackMatch}`);
                 } else {
                     // Subtitle text itself has NO domains/promo — keep it! (mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
@@ -754,7 +779,14 @@ async function main() {
         const encInfo = JSON.parse(encJsonRaw);
         const encTracks = Array.isArray(encInfo.tracks) ? encInfo.tracks : [];
         effectiveVideoTracks = encTracks.filter(t => t.type === 'video');
-        effectiveAudioTracks = encTracks.filter(t => t.type === 'audio');
+        effectiveAudioTracks = encTracks.filter(t => t.type === 'audio').map((t, idx) => {
+            const origLang = audioTracks[idx]?.properties?.language;
+            if (origLang && origLang !== 'und') {
+                t.properties = t.properties || {};
+                t.properties.language = origLang;
+            }
+            return t;
+        });
         effectiveSubTracks = encTracks.filter(t => t.type === 'subtitles');
         effectiveSubIds = effectiveSubTracks.map(t => t.id);
     }
@@ -768,7 +800,8 @@ async function main() {
         audioTracks: effectiveAudioTracks,
         cleanSubCount: effectiveSubIds.length + cleanedSrtAttachments.length,
         prefix: job.filenamePrefix || '',
-        hintAudioPart: hintAudioPart || job.hintAudioPart || ''
+        hintAudioPart: hintAudioPart || job.hintAudioPart || '',
+        tmdbMeta: job.tmdb || null
     });
     const outName = itemCustomName
         ? (itemCustomName.endsWith('.mkv') ? itemCustomName : `${itemCustomName}.mkv`)
