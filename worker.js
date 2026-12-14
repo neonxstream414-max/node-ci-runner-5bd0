@@ -335,7 +335,7 @@ function deriveFolderName(fileName, cleanTitleYear = null) {
 function parseTitleAndYear(origBase) {
     let s = String(origBase || '')
         // Strip leading [site.com] or known-TLD domain prefix (avoid stripping "Dancer.Texas"!)
-        .replace(/^(?:\[[^\]]+\]|(?:www\.)[a-z0-9-]+\.[a-z]{2,15}|[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|ws|pk|bd|uk|us|ru|icu|cfd|sbs))\s*[-_–—]*\s*/i, '')
+        .replace(/^(?:\[[^\]]+\]|(?:www\.)[a-z0-9-]+\.[a-z]{2,15}|[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|pk|bd|uk|us|ru|icu|cfd|sbs|ms|sh|bz|co|ai|st|sx|eu|click|link|shop|store|fun|space|tech|mov|cam|tube|stream|watch))\s*[-_–—]*\s*/i, '')
         // Strip leading site/group name without TLD (e.g. "Vegamovies - ", "1TamilMV - ", "HDHub4u_")
         .replace(/^(?:vegamovies|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|yts)\s*[-_–—.:]+\s*/i, '')
         // Strip trailing @handle or -Group.tld
@@ -437,12 +437,14 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
 
     // Resolution from real video stream dimensions (with filename fallback)
     const dims = String(videoTracks[0]?.properties?.pixel_dimensions || '');
-    const w = parseInt(dims.split('x')[0] || '0', 10);
+    const dimParts = dims.split('x');
+    const w = parseInt(dimParts[0] || '0', 10);
+    const h = parseInt(dimParts[1] || '0', 10);
     let resolution = '';
-    if (w >= 3800) resolution = '2160p';
-    else if (w >= 1900) resolution = '1080p';
-    else if (w >= 1260) resolution = '720p';
-    else if (w > 0) resolution = '480p';
+    if (w >= 3800 || h >= 2000) resolution = '2160p';
+    else if (w >= 1900 || h >= 1000) resolution = '1080p';
+    else if (w >= 1260 || h >= 700) resolution = '720p';
+    else if (w > 0 || h > 0) resolution = '480p';
     else {
         const rm = origBase.match(/\b(2160p|1080p|720p|480p|360p)\b/i);
         if (rm) resolution = rm[1].toLowerCase();
