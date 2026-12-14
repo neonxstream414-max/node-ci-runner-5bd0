@@ -685,6 +685,86 @@ async function main() {
     }
 
     args.push(muxInputPath);
+
+    // Generate & attach styled .ass branding subtitle track (0.1s soft-mux, zero re-encode)
+    const brandCfg = job.brandSubtitle || {};
+    if (brandCfg.enabled !== false) {
+        try {
+            let movDur = 0;
+            try {
+                const { out: durRaw } = await runCmd('ffprobe', [
+                    '-v', 'quiet', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', muxInputPath
+                ]);
+                movDur = Math.round(parseFloat(String(durRaw || '').trim()) || 0);
+            } catch {}
+            if (!movDur || movDur < 60) movDur = 7200;
+
+            const fmtAss = (sec) => {
+                const s = Math.max(0, Math.floor(sec));
+                const h = Math.floor(s / 3600);
+                const m = Math.floor((s % 3600) / 60);
+                const ss = s % 60;
+                return `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}.00`;
+            };
+            const styleHighlight = (txt) => String(txt || '')
+                .replace(/\r?\n/g, ' ')
+                .replace(/(MovieHubBD\.Com)/gi, '{\\c&H0000D7FF&\\b1}$1{\\b0\\c&H00FFFFFF&}');
+
+            const rawMsgs = String(brandCfg.messages || '')
+                .split(/\r?\n/)
+                .map(x => x.trim())
+                .filter(Boolean);
+            const msgs = rawMsgs.length > 0 ? rawMsgs : [
+                'Downloaded From MovieHubBD.Com',
+                'নকল সাইট এড়িয়ে চলুন! সবসময় আসল সাইট MovieHubBD.Com থেকে ডাউনলোড করুন',
+                'আমাদের রানিং সাইট ভিজিট করুন: MovieHubBD.Com — সবার আগে নতুন মুভি ও সিরিজ'
+            ];
+
+            const intervalSec = Math.max(60, (Number(brandCfg.intervalMin) || 12) * 60);
+            const showDur = Math.max(3, Math.min(30, Number(brandCfg.durationSec) || 10));
+            const alignment = brandCfg.position === 'bottom' ? 2 : 8;
+
+            const assLines = [
+                '[Script Info]',
+                'ScriptType: v4.00+',
+                'PlayResX: 1920',
+                'PlayResY: 1080',
+                'ScaledBorderAndShadow: yes',
+                '',
+                '[V4+ Styles]',
+                'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+                `Style: Brand,Sans,44,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2.5,1.2,${alignment},40,40,28,1`,
+                '',
+                '[Events]',
+                'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+            ];
+
+            // Intro cue
+            assLines.push(`Dialogue: 0,${fmtAss(8)},${fmtAss(8 + showDur)},Brand,,0,0,0,,${styleHighlight(msgs[0])}`);
+
+            // Periodic cues across full movie duration
+            let msgIdx = 1;
+            for (let t = intervalSec; t < movDur - 35; t += intervalSec) {
+                const lineText = msgs[msgIdx % msgs.length];
+                assLines.push(`Dialogue: 0,${fmtAss(t)},${fmtAss(t + showDur)},Brand,,0,0,0,,${styleHighlight(lineText)}`);
+                msgIdx++;
+            }
+
+            // Outro cue near end of movie
+            if (movDur > 90) {
+                const outroStart = Math.max(30, movDur - 22);
+                assLines.push(`Dialogue: 0,${fmtAss(outroStart)},${fmtAss(outroStart + showDur)},Brand,,0,0,0,,${styleHighlight('Thanks for watching! Always visit MovieHubBD.Com')}`);
+            }
+
+            const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
+            fs.writeFileSync(brandAssPath, '\uFEFF' + assLines.join('\n'), 'utf8');
+            const isDef = effectiveSubIds.length === 0 ? 'yes' : 'no';
+            const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
+            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isDef}`, brandAssPath);
+        } catch (brandErr) {
+            console.warn('[BRAND-SUB] Skipped:', brandErr.message);
+        }
+    }
     let lastMkvReport = 0;
     await runCmd('mkvmerge', args, (chunk) => {
         const m = chunk.match(/Progress:\s*(\d+)%/i);
