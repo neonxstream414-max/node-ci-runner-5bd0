@@ -508,7 +508,7 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
     const platformSource = detectPlatformAndSource(origBase);
     const audioCodec = detectAudioCodecTag(audioTracks, origBase);
     const videoCodec = detectVideoCodecTag(videoTracks, origBase);
-    const subTag = cleanSubCount > 0 ? 'ESub' : '';
+    const subTag = cleanSubCount >= 2 ? 'MSub' : (cleanSubCount === 1 ? 'ESub' : '');
 
     const cleanTitleCapped = title.length > 80 ? title.slice(0, 80).replace(/\s+\S*$/, '').trim() : title;
     const core = [
@@ -864,6 +864,7 @@ async function main() {
             const cname = codecTpl.subCodecName || fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.subCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
             if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
+            args.push('--default-track', `${t.id}:no`, '--forced-track', `${t.id}:no`);
         }
     } else {
         args.push('--no-subtitles');
@@ -907,7 +908,7 @@ async function main() {
     for (const cs of cleanedSrtAttachments) {
         const cLang = langDisplayName(cs.language) || 'English';
         const cTrackName = fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: cLang });
-        args.push('--language', `0:${cs.language || 'eng'}`);
+        args.push('--language', `0:${cs.language || 'eng'}`, '--default-track', '0:no', '--forced-track', '0:no');
         if (cTrackName) args.push('--track-name', `0:${cTrackName}`);
         args.push(cs.path);
     }
@@ -985,9 +986,8 @@ async function main() {
 
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
             fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
-            const isDef = totalCleanSubs === 0 ? 'yes' : 'no';
             const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
-            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isDef}`, brandAssPath);
+            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', '0:yes', '--forced-track', '0:yes', brandAssPath);
         } catch (brandErr) {
             console.warn('[BRAND-SUB] Skipped:', brandErr.message);
         }
