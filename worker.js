@@ -437,13 +437,14 @@ function detectVideoCodecTag(videoTracks, origBase) {
     return '';
 }
 
-function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '', tmdbMeta = null }) {
+function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '', tmdbMeta = null, csvMeta = null }) {
     let { title, year } = parseTitleAndYear(origBase);
-    if ((!title || /^[0-9a-f]{16,}$/i.test(title.replace(/\s+/g, '')) || /^video$/i.test(title)) && tmdbMeta?.title) {
-        title = String(tmdbMeta.title).trim();
+    const isCdnOrHexHash = /^[0-9a-f]{16,}$/i.test(title.replace(/\s+/g, '')) || (/^[A-Za-z0-9_-]{18,}$/.test(String(origBase || '')) && !/[.\s]/.test(String(origBase || '')));
+    if ((!title || isCdnOrHexHash || /^video$/i.test(title)) && (tmdbMeta?.title || csvMeta?.title)) {
+        title = String(tmdbMeta?.title || csvMeta?.title).replace(/^Download(?=[A-Z0-9])/i, '').trim();
     }
-    if (!year && (tmdbMeta?.year || tmdbMeta?.release_date)) {
-        year = String(tmdbMeta.year || String(tmdbMeta.release_date).slice(0, 4)).trim();
+    if (!year && (tmdbMeta?.year || tmdbMeta?.release_date || csvMeta?.year)) {
+        year = String(tmdbMeta?.year || (tmdbMeta?.release_date ? String(tmdbMeta.release_date).slice(0, 4) : '') || csvMeta?.year || '').trim();
     }
 
     // Resolution from real video stream dimensions (with filename fallback)
@@ -801,7 +802,8 @@ async function main() {
         cleanSubCount: effectiveSubIds.length + cleanedSrtAttachments.length,
         prefix: job.filenamePrefix || '',
         hintAudioPart: hintAudioPart || job.hintAudioPart || '',
-        tmdbMeta: job.tmdb || null
+        tmdbMeta: job.tmdb || null,
+        csvMeta: job.csvMeta || null
     });
     const outName = itemCustomName
         ? (itemCustomName.endsWith('.mkv') ? itemCustomName : `${itemCustomName}.mkv`)
