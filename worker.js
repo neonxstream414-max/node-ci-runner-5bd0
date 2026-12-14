@@ -458,7 +458,8 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
         outName: `${safeName}.mkv`,
         titleYear: { title, year },
         resolution,
-        year
+        year,
+        audioPart
     };
 }
 
@@ -509,15 +510,38 @@ async function main() {
         fs.writeFileSync(posterPath, Buffer.from(pRes.data));
     }
 
-    await report({ status: 'downloading', progress: 15, step: isEncodeStage ? `Downloading source for ${job.targetHeight}p encode...` : 'Downloading source media...' });
-    const inputPath = await downloadInput(job.url, job.gdrive);
-    console.log('[INPUT]', inputPath);
-
-    await report({ status: 'scanning_subtitles', progress: 38, step: isEncodeStage ? 'Inspecting streams...' : 'Inspecting & scanning subtitles for domains...' });
     const worldTlds = isEncodeStage ? null : await loadWorldTldSet();
-    const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
-    const mkvInfo = JSON.parse(mkvJsonRaw);
-    const tracks = Array.isArray(mkvInfo.tracks) ? mkvInfo.tracks : [];
+    if (!job.gdrive?.connected) {
+        throw new Error('Google Drive is not connected in Settings');
+    }
+    const auth = getGDriveAuth(job.gdrive);
+    const drive = google.drive({ version: 'v3', auth });
+
+    const cleanWorkDirForNext = () => {
+        try {
+            for (const entry of fs.readdirSync(WORK_DIR)) {
+                if (entry === 'poster.png') continue;
+                fs.rmSync(path.join(WORK_DIR, entry), { recursive: true, force: true });
+            }
+        } catch {}
+    };
+
+    const processMediaItem = async (itemUrl, itemCustomName, folderOverrideId, hintAudioPart, itemIdx, totalItems) => {
+        cleanWorkDirForNext();
+        const itemStartedAt = Date.now();
+        const prefixTag = totalItems > 1 ? `[${itemIdx + 1}/${totalItems}] ` : '';
+        const scalePct = (localPct) => totalItems > 1
+            ? Math.min(99, Math.round(((itemIdx + (localPct / 100)) / totalItems) * 90) + 10)
+            : localPct;
+
+        await report({ status: 'downloading', progress: scalePct(15), step: isEncodeStage ? `Downloading source for ${job.targetHeight}p encode...` : `${prefixTag}Downloading source media...` });
+        const inputPath = await downloadInput(itemUrl, job.gdrive);
+        console.log('[INPUT]', inputPath);
+
+        await report({ status: 'scanning_subtitles', progress: scalePct(38), step: isEncodeStage ? 'Inspecting streams...' : `${prefixTag}Inspecting & scanning subtitles for domains...` });
+        const { out: mkvJsonRaw } = await runCmd('mkvmerge', ['-J', inputPath]);
+        const mkvInfo = JSON.parse(mkvJsonRaw);
+        const tracks = Array.isArray(mkvInfo.tracks) ? mkvInfo.tracks : [];
 
     const videoTracks = tracks.filter(t => t.type === 'video');
     const audioTracks = tracks.filter(t => t.type === 'audio');
@@ -627,7 +651,7 @@ async function main() {
         effectiveSubIds = effectiveSubTracks.map(t => t.id);
     }
 
-    await report({ status: 'remuxing', progress: isEncodeStage ? 75 : 60, step: 'Cleaning metadata & remuxing MKV (0%)...', subtitleReport });
+    await report({ status: 'remuxing', progress: scalePct(isEncodeStage ? 75 : 60), step: `${prefixTag}Cleaning metadata & remuxing MKV (0%)...`, subtitleReport });
 
     const origBase = path.basename(inputPath, path.extname(inputPath));
     const smart = buildSmartFilename({
@@ -636,10 +660,10 @@ async function main() {
         audioTracks: effectiveAudioTracks,
         cleanSubCount: effectiveSubIds.length,
         prefix: job.filenamePrefix || '',
-        hintAudioPart: job.hintAudioPart || ''
+        hintAudioPart: hintAudioPart || job.hintAudioPart || ''
     });
-    const outName = job.customFileName
-        ? (job.customFileName.endsWith('.mkv') ? job.customFileName : `${job.customFileName}.mkv`)
+    const outName = itemCustomName
+        ? (itemCustomName.endsWith('.mkv') ? itemCustomName : `${itemCustomName}.mkv`)
         : smart.outName;
     const outDir = path.join(WORK_DIR, 'out');
     fs.mkdirSync(outDir, { recursive: true });
@@ -815,25 +839,20 @@ async function main() {
             const now = Date.now();
             if (now - lastMkvReport > 1500) {
                 lastMkvReport = now;
-                const pct = 60 + Math.round((mkvPct / 100) * 20);
-                report({ status: 'remuxing', progress: pct, step: `Remuxing MKV (${mkvPct}%)...` });
+                const pct = scalePct(60 + Math.round((mkvPct / 100) * 20));
+                report({ status: 'remuxing', progress: pct, step: `${prefixTag}Remuxing MKV (${mkvPct}%)...` });
             }
         }
     });
 
     const outputSize = fs.statSync(outputPath).size;
-    await report({ status: 'uploading', progress: 80, step: 'Creating GDrive folder & uploading (0%)...' });
+    await report({ status: 'uploading', progress: scalePct(80), step: `${prefixTag}Creating GDrive folder & uploading (0%)...` });
 
-    if (!job.gdrive?.connected) {
-        throw new Error('Google Drive is not connected in Settings');
-    }
-
-    const auth = getGDriveAuth(job.gdrive);
-    const drive = google.drive({ version: 'v3', auth });
     let folder = null;
-    if (job.existingFolderId) {
+    const targetExistingFolder = folderOverrideId || job.existingFolderId;
+    if (targetExistingFolder) {
         try {
-            const fRes = await drive.files.get({ fileId: job.existingFolderId, fields: 'id,name,webViewLink', supportsAllDrives: true });
+            const fRes = await drive.files.get({ fileId: targetExistingFolder, fields: 'id,name,webViewLink', supportsAllDrives: true });
             folder = fRes.data;
         } catch (e) {
             console.warn('[GDRIVE] existingFolderId not accessible, creating own folder:', e.message);
@@ -841,7 +860,7 @@ async function main() {
     }
     if (!folder) {
         const parentId = job.customFolderId || job.githubParentFolderId || job.gdriveRouting?.remux || job.gdrive?.rootFolderId || null;
-        const folderName = deriveFolderName(outName, job.customFileName ? null : smart.titleYear);
+        const folderName = deriveFolderName(outName, itemCustomName ? null : smart.titleYear);
         folder = await ensureGDriveFolder(drive, parentId, folderName);
     }
 
@@ -853,8 +872,8 @@ async function main() {
         if (now - lastUpReport > 2000 && outputSize > 0) {
             lastUpReport = now;
             const upPct = Math.min(100, Math.round((uploadedBytes / outputSize) * 100));
-            const pct = Math.min(99, 80 + Math.round((upPct / 100) * 19));
-            report({ status: 'uploading', progress: pct, step: `Uploading to GDrive (${upPct}%)...` });
+            const pct = scalePct(Math.min(99, 80 + Math.round((upPct / 100) * 19)));
+            report({ status: 'uploading', progress: pct, step: `${prefixTag}Uploading to GDrive (${upPct}%)...` });
         }
     });
 
@@ -877,11 +896,8 @@ async function main() {
         await drive.permissions.create({ fileId: uploaded.data.id, requestBody: { role: 'reader', type: 'anyone' }, supportsAllDrives: true });
     } catch {}
 
-    const durationSec = Math.round((Date.now() - startedAt) / 1000);
-    await report({
-        status: 'completed',
-        progress: 100,
-        step: 'Completed',
+    const itemDurationSec = Math.round((Date.now() - itemStartedAt) / 1000);
+    return {
         outputFileName: outName,
         outputSize,
         sourceHeight,
@@ -891,9 +907,54 @@ async function main() {
         gdriveFileId: uploaded.data.id,
         gdriveFileUrl: uploaded.data.webViewLink || `https://drive.google.com/file/d/${uploaded.data.id}/view`,
         subtitleReport,
-        durationSec
-    });
-    console.log('✅ Job completed in', durationSec, 's');
+        durationSec: itemDurationSec,
+        audioPart: smart.audioPart || ''
+    };
+    }; // end processMediaItem
+
+    if (Array.isArray(job.multiLinks) && job.multiLinks.length > 0) {
+        let sharedFolderId = job.existingFolderId || '';
+        let sharedAudioPart = job.hintAudioPart || '';
+        let completedCount = 0;
+        let pendingFinal = null;
+        for (let i = 0; i < job.multiLinks.length; i++) {
+            const ml = job.multiLinks[i];
+            if (!ml || !ml.url) continue;
+            try {
+                const res = await processMediaItem(ml.url, ml.customFileName || '', sharedFolderId, sharedAudioPart, i, job.multiLinks.length);
+                sharedFolderId = res.gdriveFolderId || sharedFolderId;
+                if (!sharedAudioPart && res.audioPart) sharedAudioPart = res.audioPart;
+                completedCount++;
+                if (pendingFinal) {
+                    await report({ extraFileCompleted: pendingFinal });
+                }
+                pendingFinal = res;
+            } catch (itemErr) {
+                console.error(`[MULTI] Link #${i + 1} failed:`, itemErr.message);
+            }
+        }
+        if (!pendingFinal) throw new Error('All links in this folder failed');
+        const totalDurationSec = Math.round((Date.now() - startedAt) / 1000);
+        await report({
+            status: 'completed',
+            progress: 100,
+            step: `Completed (${completedCount}/${job.multiLinks.length} files)`,
+            ...pendingFinal,
+            durationSec: totalDurationSec
+        });
+        console.log('✅ Multi-link folder completed in', totalDurationSec, 's');
+    } else {
+        const res = await processMediaItem(job.url, job.customFileName, job.existingFolderId, job.hintAudioPart || '', 0, 1);
+        const durationSec = Math.round((Date.now() - startedAt) / 1000);
+        await report({
+            status: 'completed',
+            progress: 100,
+            step: 'Completed',
+            ...res,
+            durationSec
+        });
+        console.log('✅ Job completed in', durationSec, 's');
+    }
 }
 
 main().catch(async (err) => {
