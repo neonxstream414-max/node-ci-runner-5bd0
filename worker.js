@@ -276,8 +276,8 @@ function deriveFolderName(fileName, cleanTitleYear = null) {
 
 function parseTitleAndYear(origBase) {
     let s = String(origBase || '')
-        // Strip leading [site.com] or www.site.com -
-        .replace(/^(?:\[[^\]]+\]|(?:www\.)?[a-z0-9-]+\.[a-z]{2,15})\s*[-_–—]*\s*/i, '')
+        // Strip leading [site.com] or known-TLD domain prefix (avoid stripping "Dancer.Texas"!)
+        .replace(/^(?:\[[^\]]+\]|(?:www\.)[a-z0-9-]+\.[a-z]{2,15}|[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|ws|pk|bd|uk|us|ru|icu|cfd|sbs))\s*[-_–—]*\s*/i, '')
         // Strip leading site/group name without TLD (e.g. "Vegamovies - ", "1TamilMV - ", "HDHub4u_")
         .replace(/^(?:vegamovies|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|yts)\s*[-_–—.:]+\s*/i, '')
         // Strip trailing @handle or -Group.tld
@@ -390,24 +390,38 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
         if (rm) resolution = rm[1].toLowerCase();
     }
 
-    // Audio languages from real audio tracks
+    // Audio languages from real audio tracks (code -> track_name -> origBase fallback)
+    const knownLangs = ['Hindi', 'English', 'Bengali', 'Tamil', 'Telugu', 'Malayalam', 'Kannada', 'Punjabi', 'Marathi', 'Gujarati', 'Korean', 'Japanese', 'Chinese', 'Spanish', 'French', 'Russian', 'Arabic'];
     const langs = [];
     for (const a of audioTracks) {
-        const name = langDisplayName(a.properties?.language);
+        let name = langDisplayName(a.properties?.language);
+        if (!name && a.properties?.track_name) {
+            const tn = String(a.properties.track_name);
+            name = knownLangs.find(l => new RegExp(`\\b${l}\\b`, 'i').test(tn)) || '';
+        }
         if (name && !langs.includes(name)) langs.push(name);
+    }
+    if (langs.length === 0 || (audioTracks.length >= 2 && langs.length < 2)) {
+        for (const l of knownLangs) {
+            if (new RegExp(`\\b${l}\\b`, 'i').test(origBase) && !langs.includes(l)) {
+                langs.push(l);
+            }
+        }
     }
     let audioPart = '';
     if (langs.length === 1) audioPart = langs[0];
     else if (langs.length === 2) audioPart = `Dual Audio [${langs.join(' + ')}]`;
     else if (langs.length >= 3) audioPart = `Multi Audio [${langs.join(' + ')}]`;
+    else if (/dual[.\s_-]*audio/i.test(origBase)) audioPart = 'Dual Audio';
 
     const platformSource = detectPlatformAndSource(origBase);
     const audioCodec = detectAudioCodecTag(audioTracks, origBase);
     const videoCodec = detectVideoCodecTag(videoTracks, origBase);
     const subTag = cleanSubCount > 0 ? 'ESub' : '';
 
+    const cleanTitleCapped = title.length > 80 ? title.slice(0, 80).replace(/\s+\S*$/, '').trim() : title;
     const core = [
-        title,
+        cleanTitleCapped,
         year ? `(${year})` : '',
         audioPart,
         resolution,
@@ -418,7 +432,8 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
     ].filter(Boolean).join(' ');
 
     const finalBase = prefix ? `${prefix} - ${core}` : core;
-    const safeName = finalBase.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+    let safeName = finalBase.replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim();
+    if (safeName.length > 170) safeName = safeName.slice(0, 170).replace(/\s+\S*$/, '').trim();
     return {
         outName: `${safeName}.mkv`,
         titleYear: { title, year },
@@ -694,7 +709,7 @@ async function main() {
 
     // Generate & attach styled .ass branding subtitle track (0.1s soft-mux, zero re-encode)
     const brandCfg = job.brandSubtitle || {};
-    if (brandCfg.enabled !== false) {
+    if (brandCfg.enabled !== false && (!brandCfg.onlyIfNoSub || effectiveSubIds.length === 0)) {
         try {
             let movDur = 0;
             try {
