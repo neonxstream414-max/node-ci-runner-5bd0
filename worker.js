@@ -201,8 +201,9 @@ async function loadWorldTldSet() {
 }
 
 function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
-    // Strip SRT timestamps and HTML/ASS tags before scanning
+    // Strip SRT timestamps, HTML/ASS tags, and zero-width chars before scanning
     const cleaned = String(text || '')
+        .replace(/\u200B|\u200C|\u200D|\uFEFF/g, '')
         .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, ' ')
         .replace(/<[^>]+>/g, ' ')
         .replace(/\{\\[^}]+\}/g, ' ');
@@ -211,7 +212,8 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
         /https?:\/\/[^\s<>"]+/i,
         /\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/i,
         /\bt\.me\/[a-z0-9_]+/i,
-        /@[a-z0-9_]{4,}/i
+        /@[a-z0-9_]{4,}/i,
+        /\b(?:vegamovies|vegamoviez|rogmovies|hdhub4u|katmoviehd|mlwbd|1?tamilmv|filmyzilla|filmy4wap|bolly4u|moviesmod|uhdmovies|olamovies|mkvcinemas|desiremovies|9xmovies|ssrmovies|pagalmovies|downloadhub|cineb|hubcloud|hubdrive|nexdrive|hblinks)\b/i
     ];
     for (const d of extraDomains) {
         if (d && typeof d === 'string' && d.trim()) {
@@ -569,12 +571,29 @@ async function main() {
             subtitleReport.kept.push({ id: sub.id, language: sub.properties?.language || 'und' });
         }
     } else {
-        for (const sub of subTracks) {
+        for (let subIdx = 0; subIdx < subTracks.length; subIdx++) {
+            const sub = subTracks[subIdx];
             const lang = sub.properties?.language || 'und';
+            const trackName = String(sub.properties?.track_name || '');
+            const trackMatch = scanSubtitleTextForDomains(trackName, job.subtitleDomains || [], worldTlds);
+            if (trackMatch) {
+                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
+                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
+                continue;
+            }
             const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
+            const tempRaw = path.join(WORK_DIR, `sub_${sub.id}.raw`);
+            let text = '';
             try {
-                await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:${sub.id}`, '-c:s', 'srt', tempSrt]);
-                const text = fs.existsSync(tempSrt) ? fs.readFileSync(tempSrt, 'utf8') : '';
+                await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:s:${subIdx}`, '-c:s', 'srt', tempSrt]);
+                if (fs.existsSync(tempSrt)) text = fs.readFileSync(tempSrt, 'utf8');
+            } catch {
+                try {
+                    await runCmd('mkvextract', ['tracks', inputPath, `${sub.id}:${tempRaw}`]);
+                    if (fs.existsSync(tempRaw)) text = fs.readFileSync(tempRaw, 'utf8');
+                } catch {}
+            }
+            if (text) {
                 const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
                 if (matched) {
                     subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
@@ -584,7 +603,7 @@ async function main() {
                     subtitleReport.kept.push({ id: sub.id, language: lang });
                     console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
                 }
-            } catch (e) {
+            } else {
                 cleanSubIds.push(sub.id);
                 subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
             }
