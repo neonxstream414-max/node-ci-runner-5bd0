@@ -669,9 +669,9 @@ async function main() {
             }
             if (text) {
                 const { total, kept, removedSamples } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
-                if (total <= 25 && (removedSamples.length > 0 || trackMatch)) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Spam/Promo track', matchedSample: removedSamples[0] || trackMatch });
-                    console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues) — ${removedSamples[0] || trackMatch}`);
+                if (total <= 25 && removedSamples.length > 0) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Spam/Promo track', matchedSample: removedSamples[0] });
+                    console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
                     if (kept.length >= 10) {
                         const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
@@ -683,17 +683,15 @@ async function main() {
                         subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Promo-only track', matchedSample: removedSamples[0] });
                         console.log(`[SUB] Avoiding #${sub.id} (${lang}) — too few clean cues (${kept.length})`);
                     }
-                } else if (trackMatch) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
-                    console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
                 } else {
+                    // Subtitle text itself has NO domains/promo — keep it! (mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
                     subtitleReport.kept.push({ id: sub.id, language: lang });
-                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
+                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean text`);
                 }
             } else if (trackMatch) {
-                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
-                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
+                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Non-text track with domain name', matchedSample: trackMatch });
+                console.log(`[SUB] Avoiding non-text #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
             } else {
                 cleanSubIds.push(sub.id);
                 subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
