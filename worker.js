@@ -374,7 +374,7 @@ function detectVideoCodecTag(videoTracks, origBase) {
     return '';
 }
 
-function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix }) {
+function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '' }) {
     const { title, year } = parseTitleAndYear(origBase);
 
     // Resolution from real video stream dimensions (with filename fallback)
@@ -402,9 +402,28 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
         if (name && !langs.includes(name)) langs.push(name);
     }
     if (langs.length === 0 || (audioTracks.length >= 2 && langs.length < 2)) {
-        for (const l of knownLangs) {
-            if (new RegExp(`\\b${l}\\b`, 'i').test(origBase) && !langs.includes(l)) {
-                langs.push(l);
+        const abbrMap = [
+            ['Hindi', /\b(?:hindi|hin)\b/i],
+            ['English', /\b(?:english|eng)\b/i],
+            ['Bengali', /\b(?:bengali|bangla|ben)\b/i],
+            ['Tamil', /\b(?:tamil|tam)\b/i],
+            ['Telugu', /\b(?:telugu|tel)\b/i],
+            ['Malayalam', /\b(?:malayalam|mal)\b/i],
+            ['Kannada', /\b(?:kannada|kan)\b/i],
+            ['Punjabi', /\b(?:punjabi|pun)\b/i],
+            ['Marathi', /\b(?:marathi|mar)\b/i],
+            ['Gujarati', /\b(?:gujarati|guj)\b/i],
+            ['Korean', /\b(?:korean|kor)\b/i],
+            ['Japanese', /\b(?:japanese|jpn|jap)\b/i],
+            ['Chinese', /\b(?:chinese|chi|zho)\b/i],
+            ['Spanish', /\b(?:spanish|spa)\b/i],
+            ['French', /\b(?:french|fre|fra)\b/i],
+            ['Russian', /\b(?:russian|rus)\b/i],
+            ['Arabic', /\b(?:arabic|ara)\b/i]
+        ];
+        for (const [langName, rx] of abbrMap) {
+            if (rx.test(origBase) && !langs.includes(langName)) {
+                langs.push(langName);
             }
         }
     }
@@ -412,6 +431,7 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
     if (langs.length === 1) audioPart = langs[0];
     else if (langs.length === 2) audioPart = `Dual Audio [${langs.join(' + ')}]`;
     else if (langs.length >= 3) audioPart = `Multi Audio [${langs.join(' + ')}]`;
+    else if (hintAudioPart) audioPart = hintAudioPart;
     else if (/dual[.\s_-]*audio/i.test(origBase)) audioPart = 'Dual Audio';
 
     const platformSource = detectPlatformAndSource(origBase);
@@ -615,7 +635,8 @@ async function main() {
         videoTracks: effectiveVideoTracks,
         audioTracks: effectiveAudioTracks,
         cleanSubCount: effectiveSubIds.length,
-        prefix: job.filenamePrefix || ''
+        prefix: job.filenamePrefix || '',
+        hintAudioPart: job.hintAudioPart || ''
     });
     const outName = job.customFileName
         ? (job.customFileName.endsWith('.mkv') ? job.customFileName : `${job.customFileName}.mkv`)
