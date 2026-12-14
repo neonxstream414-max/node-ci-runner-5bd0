@@ -1020,6 +1020,7 @@ async function main() {
     const itemDurationSec = Math.round((Date.now() - itemStartedAt) / 1000);
     return {
         outputFileName: outName,
+        sourceFileName: path.basename(inputPath),
         outputSize,
         sourceHeight,
         gdriveFolderId: folder.id,
