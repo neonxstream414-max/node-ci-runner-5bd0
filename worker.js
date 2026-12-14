@@ -163,9 +163,10 @@ async function downloadInput(url, gdrive) {
     console.log('[DL] Trying yt-dlp for:', url);
     await runCmd('yt-dlp', [
         '--no-warnings',
+        '--trim-filenames', '150',
         '-f', 'bestvideo+bestaudio/best',
         '--merge-output-format', 'mkv',
-        '-o', path.join(WORK_DIR, '%(title)s.%(ext)s'),
+        '-o', path.join(WORK_DIR, '%(title).120s.%(ext)s'),
         url
     ]);
     const files = fs.readdirSync(WORK_DIR).filter(f => !f.endsWith('.png') && !f.endsWith('.xml') && !f.endsWith('.srt'));
