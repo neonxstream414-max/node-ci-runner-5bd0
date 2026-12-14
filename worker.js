@@ -604,7 +604,9 @@ async function main() {
     const outName = job.customFileName
         ? (job.customFileName.endsWith('.mkv') ? job.customFileName : `${job.customFileName}.mkv`)
         : smart.outName;
-    const outputPath = path.join(WORK_DIR, outName);
+    const outDir = path.join(WORK_DIR, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const outputPath = path.join(outDir, outName);
 
     const metaTpl = job.metadataTemplate || {};
     const codecTpl = job.codecTemplate || {};
