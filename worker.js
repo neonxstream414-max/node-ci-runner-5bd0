@@ -63,7 +63,10 @@ function runCmd(bin, args, onOutput = null) {
         });
         proc.on('close', code => {
             if (code === 0) resolve({ out, err });
-            else reject(new Error(`${bin} exited with code ${code}: ${err.slice(-500)}`));
+            else {
+                const detail = (err.trim() || out.trim()).slice(-500);
+                reject(new Error(`${bin} exited with code ${code}: ${detail}`));
+            }
         });
         proc.on('error', reject);
     });
@@ -757,7 +760,7 @@ async function main() {
             }
 
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
-            fs.writeFileSync(brandAssPath, '\uFEFF' + assLines.join('\n'), 'utf8');
+            fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
             const isDef = effectiveSubIds.length === 0 ? 'yes' : 'no';
             const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
             args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isDef}`, brandAssPath);
