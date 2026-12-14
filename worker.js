@@ -1061,7 +1061,7 @@ async function main() {
     return {
         outputFileName: outName,
         sourceFileName: path.basename(inputPath),
-        sourceMeta: itemSourceMeta || null,
+        sourceMeta: { ...(itemSourceMeta || {}), finalUrl: (itemSourceMeta && itemSourceMeta.finalUrl) || itemUrl || null },
         outputSize,
         sourceHeight,
         gdriveFolderId: folder.id,
