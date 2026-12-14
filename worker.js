@@ -334,8 +334,13 @@ function deriveFolderName(fileName, cleanTitleYear = null) {
 
 function parseTitleAndYear(origBase) {
     let s = String(origBase || '')
-        // Strip leading [site.com] or known-TLD domain prefix (avoid stripping "Dancer.Texas"!)
-        .replace(/^(?:\[[^\]]+\]|(?:www\.)[a-z0-9-]+\.[a-z]{2,15}|[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|pk|bd|uk|us|ru|icu|cfd|sbs|ms|sh|bz|co|ai|st|sx|eu|click|link|shop|store|fun|space|tech|mov|cam|tube|stream|watch))\s*[-_–—]*\s*/i, '')
+        // Strip leading [site.com]
+        .replace(/^\[[^\]]+\]\s*[-_–—.]*\s*/i, '')
+        // Strip leading www.domain.tld followed by separator/space (never dot-joined title words!)
+        .replace(/^www\.[a-z0-9-]+\.[a-z]{2,15}(?:\s*[-_–—]+\s*|\s+)/i, '')
+        // Strip leading domain.tld ONLY when followed by explicit dash/underscore separator (e.g. "HDHub4u.Ms - ", "1TamilMV.zip - ")
+        // Never strip dot-separated English title words like "How.to.Make" or "Lost.in.Space"!
+        .replace(/^[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|pk|bd|uk|us|ru|icu|cfd|sbs|ms|sh|bz|co|ai|st|sx|eu|click|link|shop|store|fun|space|tech|mov|cam|tube|stream|watch)\s*[-_–—]+\s*/i, '')
         // Strip leading site/group name without TLD (e.g. "Vegamovies - ", "1TamilMV - ", "HDHub4u_")
         .replace(/^(?:vegamovies|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|yts)\s*[-_–—.:]+\s*/i, '')
         // Strip trailing @handle or -Group.tld
