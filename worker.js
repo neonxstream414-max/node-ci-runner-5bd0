@@ -243,6 +243,53 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
     return null;
 }
 
+function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
+    const blocks = String(srtText || '').replace(/\r\n/g, '\n').trim().split(/\n\s*\n+/);
+    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|visit\s+our|subtitles?\s+by|synced\s+by|encoded\s+by)\b/i;
+    const kept = [];
+    const removedSamples = [];
+    for (const blk of blocks) {
+        const domainHit = scanSubtitleTextForDomains(blk, extraDomains, worldTlds);
+        const promoHit = promoRx.test(blk);
+        if (domainHit || promoHit) {
+            removedSamples.push(domainHit || 'promo-text');
+        } else {
+            kept.push(blk);
+        }
+    }
+    return { total: blocks.length, kept, removedSamples };
+}
+
+async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
+    const clipPath = path.join(WORK_DIR, `clip_${audioIdx}.wav`);
+    const pyPath = path.join(WORK_DIR, 'detect_lang.py');
+    const ss = durationSec > 1200 ? 900 : Math.max(30, Math.floor(durationSec * 0.25));
+    try {
+        await runCmd('ffmpeg', ['-y', '-v', 'error', '-ss', String(ss), '-t', '25', '-i', inputPath, '-map', `0:a:${audioIdx}`, '-ac', '1', '-ar', '16000', '-f', 'wav', clipPath]);
+        if (!fs.existsSync(clipPath) || fs.statSync(clipPath).size < 10000) return '';
+        const pyCode = [
+            'import sys',
+            'from faster_whisper import WhisperModel',
+            'm = WhisperModel("tiny", device="cpu", compute_type="int8")',
+            '_, info = m.transcribe(sys.argv[1], vad_filter=True)',
+            'print(f"{info.language}:{info.language_probability:.3f}")'
+        ].join('\n');
+        fs.writeFileSync(pyPath, pyCode, 'utf8');
+        const { out } = await runCmd('python3', [pyPath, clipPath]);
+        const [code, probStr] = String(out || '').trim().split(':');
+        const prob = parseFloat(probStr || '0');
+        console.log(`[WHISPER] Audio #${audioIdx} -> ${code} (prob=${prob})`);
+        if (prob < 0.60) return '';
+        const isoMap = { hi: 'hin', en: 'eng', bn: 'ben', ta: 'tam', te: 'tel', ml: 'mal', kn: 'kan', pa: 'pan', mr: 'mar', gu: 'guj', ko: 'kor', ja: 'jpn', zh: 'chi', es: 'spa', fr: 'fre', ru: 'rus', ar: 'ara' };
+        return isoMap[code] || '';
+    } catch (e) {
+        console.warn(`[WHISPER] Skipped #${audioIdx}:`, e.message);
+        return '';
+    } finally {
+        try { if (fs.existsSync(clipPath)) fs.unlinkSync(clipPath); } catch {}
+    }
+}
+
 function xmlEscape(str) {
     return String(str || '')
         .replace(/&/g, '&amp;')
@@ -563,6 +610,22 @@ async function main() {
 
     const subtitleReport = { kept: [], avoided: [] };
     const cleanSubIds = [];
+    const cleanedSrtAttachments = [];
+
+    // 3-Step Audio 'und' Language Detection (tag -> track_name -> faster-whisper tiny 25s clip)
+    const movDurationSec = Math.round(Number(mkvInfo?.container?.properties?.duration || 0) / 1e9) || 0;
+    for (let aIdx = 0; aIdx < audioTracks.length; aIdx++) {
+        const at = audioTracks[aIdx];
+        const curLang = String(at.properties?.language || '').toLowerCase();
+        const tName = String(at.properties?.track_name || '');
+        if ((!curLang || curLang === 'und') && !/\b(?:hindi|english|bengali|tamil|telugu|malayalam|kannada|punjabi|korean|japanese|hin|eng|ben|tam|tel)\b/i.test(tName)) {
+            const detected = await detectAudioLangWithWhisper(inputPath, aIdx, movDurationSec);
+            if (detected) {
+                at.properties = at.properties || {};
+                at.properties.language = detected;
+            }
+        }
+    }
 
     if (isEncodeStage) {
         // Subtitles in Stage 1 GDrive file are already domain-scanned & clean
@@ -576,16 +639,11 @@ async function main() {
             const lang = sub.properties?.language || 'und';
             const trackName = String(sub.properties?.track_name || '');
             const trackMatch = scanSubtitleTextForDomains(trackName, job.subtitleDomains || [], worldTlds);
-            if (trackMatch) {
-                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
-                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
-                continue;
-            }
             const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
             const tempRaw = path.join(WORK_DIR, `sub_${sub.id}.raw`);
             let text = '';
             try {
-                await runCmd('ffmpeg', ['-y', '-i', inputPath, '-map', `0:s:${subIdx}`, '-c:s', 'srt', tempSrt]);
+                await runCmd('ffmpeg', ['-y', '-v', 'error', '-i', inputPath, '-map', `0:s:${subIdx}`, '-c:s', 'srt', tempSrt]);
                 if (fs.existsSync(tempSrt)) text = fs.readFileSync(tempSrt, 'utf8');
             } catch {
                 try {
@@ -594,15 +652,32 @@ async function main() {
                 } catch {}
             }
             if (text) {
-                const matched = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
-                if (matched) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain detected', matchedSample: matched });
-                    console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain found: ${matched}`);
+                const { total, kept, removedSamples } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
+                if (total <= 25 && (removedSamples.length > 0 || trackMatch)) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Spam/Promo track', matchedSample: removedSamples[0] || trackMatch });
+                    console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues) — ${removedSamples[0] || trackMatch}`);
+                } else if (removedSamples.length > 0) {
+                    if (kept.length >= 10) {
+                        const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
+                        fs.writeFileSync(cleanPath, kept.join('\n\n') + '\n', 'utf8');
+                        cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
+                        subtitleReport.kept.push({ id: sub.id, language: lang, note: `cleaned (${removedSamples.length} promo cues removed)` });
+                        console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
+                    } else {
+                        subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Promo-only track', matchedSample: removedSamples[0] });
+                        console.log(`[SUB] Avoiding #${sub.id} (${lang}) — too few clean cues (${kept.length})`);
+                    }
+                } else if (trackMatch) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
+                    console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
                 } else {
                     cleanSubIds.push(sub.id);
                     subtitleReport.kept.push({ id: sub.id, language: lang });
                     console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean`);
                 }
+            } else if (trackMatch) {
+                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Domain in track name', matchedSample: trackMatch });
+                console.log(`[SUB] Avoiding #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
             } else {
                 cleanSubIds.push(sub.id);
                 subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
@@ -677,7 +752,7 @@ async function main() {
         origBase,
         videoTracks: effectiveVideoTracks,
         audioTracks: effectiveAudioTracks,
-        cleanSubCount: effectiveSubIds.length,
+        cleanSubCount: effectiveSubIds.length + cleanedSrtAttachments.length,
         prefix: job.filenamePrefix || '',
         hintAudioPart: hintAudioPart || job.hintAudioPart || ''
     });
@@ -717,7 +792,9 @@ async function main() {
     if (effectiveAudioTracks.length > 0) {
         args.push('--audio-tracks', effectiveAudioTracks.map(t => t.id).join(','));
         for (const t of effectiveAudioTracks) {
-            const lang = langDisplayName(t.properties?.language);
+            const iso = t.properties?.language;
+            if (iso && iso !== 'und') args.push('--language', `${t.id}:${iso}`);
+            const lang = langDisplayName(iso);
             const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
             const finalName = codecTpl.audioCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
             if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
@@ -771,9 +848,18 @@ async function main() {
 
     args.push(muxInputPath);
 
+    for (const cs of cleanedSrtAttachments) {
+        const cLang = langDisplayName(cs.language) || 'English';
+        const cTrackName = fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: cLang });
+        args.push('--language', `0:${cs.language || 'eng'}`);
+        if (cTrackName) args.push('--track-name', `0:${cTrackName}`);
+        args.push(cs.path);
+    }
+
     // Generate & attach styled .ass branding subtitle track (0.1s soft-mux, zero re-encode)
+    const totalCleanSubs = effectiveSubIds.length + cleanedSrtAttachments.length;
     const brandCfg = job.brandSubtitle || {};
-    if (brandCfg.enabled !== false && (!brandCfg.onlyIfNoSub || effectiveSubIds.length === 0)) {
+    if (brandCfg.enabled !== false && (!brandCfg.onlyIfNoSub || totalCleanSubs === 0)) {
         try {
             let movDur = 0;
             try {
@@ -843,7 +929,7 @@ async function main() {
 
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
             fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
-            const isDef = effectiveSubIds.length === 0 ? 'yes' : 'no';
+            const isDef = totalCleanSubs === 0 ? 'yes' : 'no';
             const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
             args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isDef}`, brandAssPath);
         } catch (brandErr) {
