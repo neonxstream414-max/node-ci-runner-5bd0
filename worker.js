@@ -283,6 +283,16 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     return { total: blocks.length, kept, removedSamples, isAss: false };
 }
 
+function detectIsSdh(track, subText = '') {
+    if (track?.properties?.flag_hearing_impaired === true) return true;
+    const tn = String(track?.properties?.track_name || '');
+    if (/\b(?:sdh|hi|hearing[\s._-]*impaired)\b/i.test(tn)) return true;
+    if (!subText) return false;
+    const sdhMatches = String(subText).match(/♪|♫|\[(?:[a-z][a-z\s,'-]{2,28})\]|\((?:music|sighs?|groans?|chuckles?|laughs?|laughter|applause|coughs?|panting|screaming|whispering|thunder|knocking|ringing|footsteps|door\s+\w+)\)/gi) || [];
+    const cueCount = (String(subText).match(/-->|^Dialogue:/gim) || []).length;
+    return sdhMatches.length >= 8 || (sdhMatches.length >= 5 && cueCount > 0 && (sdhMatches.length / cueCount) >= 0.08);
+}
+
 async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec, origHint = '') {
     const clipPath = path.join(WORK_DIR, `clip_${audioIdx}.wav`);
     const pyPath = path.join(WORK_DIR, 'detect_lang.py');
@@ -708,10 +718,15 @@ async function main() {
         }
     }
 
+    const subSdhMap = new Map();
+    const oldAudioNameMap = new Map(audioTracks.map((a, i) => [i, String(a.properties?.track_name || '')]));
+    const oldSubNameMap = new Map(subTracks.map((s) => [s.id, String(s.properties?.track_name || '')]));
+
     if (isEncodeStage) {
         // Subtitles in Stage 1 GDrive file are already domain-scanned & clean
         for (const sub of subTracks) {
             cleanSubIds.push(sub.id);
+            subSdhMap.set(sub.id, detectIsSdh(sub, ''));
             subtitleReport.kept.push({ id: sub.id, language: sub.properties?.language || 'und' });
         }
     } else {
@@ -733,6 +748,7 @@ async function main() {
                 } catch {}
             }
             if (text) {
+                const isSdh = detectIsSdh(sub, text);
                 const { total, kept, removedSamples, isAss, headerLines } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
                 const promoRatio = removedSamples.length / Math.max(1, total);
                 const isSpamTrack = removedSamples.length > 0 && (total <= 60 || kept.length < 80 || promoRatio > 0.25);
@@ -750,19 +766,22 @@ async function main() {
                     const cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
                     const cleanBody = isAss ? [...(headerLines || []), ...kept].join('\n') + '\n' : kept.join('\n\n') + '\n';
                     fs.writeFileSync(cleanPath, cleanBody, 'utf8');
-                    cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
-                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
-                    console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
+                    cleanedSrtAttachments.push({ origId: sub.id, path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '', oldTrackName: trackName, isSdh });
+                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
+                    console.log(`[SUB] Cleaned #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
                 } else {
                     // Subtitle text itself has NO domains/promo — ALWAYS keep it (even if trackName had VegaMovies; mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
-                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, totalCues: total });
-                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean text (${total} cues)`);
+                    subSdhMap.set(sub.id, isSdh);
+                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total });
+                    console.log(`[SUB] Keeping #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — clean text (${total} cues)`);
                 }
             } else {
                 // Could not extract text (e.g. PGS/VobSub image sub) — NEVER drop just because of trackName! Keep safely.
+                const isSdh = detectIsSdh(sub, '');
                 cleanSubIds.push(sub.id);
-                subtitleReport.kept.push({ id: sub.id, language: lang, trackName, note: 'non-text/kept safely' });
+                subSdhMap.set(sub.id, isSdh);
+                subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, note: 'non-text/kept safely' });
             }
         }
     }
@@ -858,6 +877,7 @@ async function main() {
     const metaTpl = job.metadataTemplate || {};
     const codecTpl = job.codecTemplate || {};
     const siteName = metaTpl.siteName || '';
+    const cleanTrackSite = String(siteName || '').replace(/^Downloaded\s+From\s*[-–—:]\s*/i, '').trim() || 'MovieHubBD.Com';
     const baseNoExt = path.basename(outName, '.mkv');
     const year = smart.year || '';
     const resolution = smart.resolution || '';
@@ -875,7 +895,7 @@ async function main() {
         args.push('--video-tracks', effectiveVideoTracks.map(t => t.id).join(','));
         for (const t of effectiveVideoTracks) {
             const lang = langDisplayName(t.properties?.language);
-            const cname = codecTpl.videoCodecName || fillVars(metaTpl.trackNames?.video || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
+            const cname = codecTpl.videoCodecName || fillVars(metaTpl.trackNames?.video || '{language} | {siteName}', { fileName: baseNoExt, siteName: cleanTrackSite, resolution, year, language: lang });
             const finalName = codecTpl.videoCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
             if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
         }
@@ -896,7 +916,7 @@ async function main() {
                 args.push('--default-track', `${t.id}:${isHin ? 'yes' : 'no'}`, '--forced-track', `${t.id}:${isHin ? 'yes' : 'no'}`);
             }
             const lang = langDisplayName(iso);
-            const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
+            const cname = codecTpl.audioCodecName || fillVars(metaTpl.trackNames?.audio || '{language} | {siteName}', { fileName: baseNoExt, siteName: cleanTrackSite, resolution, year, language: lang });
             const finalName = codecTpl.audioCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
             if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
         }
@@ -906,8 +926,10 @@ async function main() {
         args.push('--subtitle-tracks', effectiveSubIds.join(','));
         for (const t of effectiveSubTracks.filter(s => effectiveSubIds.includes(s.id))) {
             const lang = langDisplayName(t.properties?.language);
-            const cname = codecTpl.subCodecName || fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: lang });
-            const finalName = codecTpl.subCodecName ? (lang ? `${lang} | ${cname}` : cname) : cname;
+            const isSdh = subSdhMap.get(t.id) === true;
+            const subLangLabel = isSdh && lang ? `${lang} (SDH)` : (isSdh ? 'SDH' : lang);
+            const subTplSite = String(codecTpl.subCodecName || cleanTrackSite).replace(/^Downloaded\s+From\s*[-–—:]\s*/i, '').trim() || 'MovieHubBD.Com';
+            const finalName = subLangLabel ? `${subLangLabel} | ${subTplSite}` : subTplSite;
             if (finalName) args.push('--track-name', `${t.id}:${finalName}`);
             args.push('--default-track', `${t.id}:no`, '--forced-track', `${t.id}:no`);
         }
@@ -952,7 +974,9 @@ async function main() {
 
     for (const cs of cleanedSrtAttachments) {
         const cLang = langDisplayName(cs.language) || 'English';
-        const cTrackName = fillVars(metaTpl.trackNames?.subtitle || '{language} | {siteName}', { fileName: baseNoExt, siteName, resolution, year, language: cLang });
+        const subLangLabel = cs.isSdh ? `${cLang} (SDH)` : cLang;
+        const subTplSite = String(codecTpl.subCodecName || cleanTrackSite).replace(/^Downloaded\s+From\s*[-–—:]\s*/i, '').trim() || 'MovieHubBD.Com';
+        const cTrackName = `${subLangLabel} | ${subTplSite}`;
         args.push('--language', `0:${cs.language || 'eng'}`, '--default-track', '0:no', '--forced-track', '0:no');
         if (cTrackName) args.push('--track-name', `0:${cTrackName}`);
         args.push(cs.path);
@@ -1031,7 +1055,7 @@ async function main() {
 
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
             fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
-            const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
+            const trackTitle = `${cleanTrackSite} [Info]`;
             args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', '0:yes', '--forced-track', '0:yes', brandAssPath);
         } catch (brandErr) {
             console.warn('[BRAND-SUB] Skipped:', brandErr.message);
@@ -1088,8 +1112,30 @@ async function main() {
             video: outVid.length,
             audio: outAud.length,
             audioLangs: outAud.map(a => a.properties?.language || 'und'),
+            audioDetails: outAud.map((a, idx) => ({
+                id: a.id,
+                language: a.properties?.language || 'und',
+                oldName: oldAudioNameMap.get(idx) || '',
+                newName: a.properties?.track_name || '',
+                isDefault: Boolean(a.properties?.default_track),
+                isForced: Boolean(a.properties?.forced_track)
+            })),
             subs: outSub.length,
-            subDetails: outSub.map(s => ({ id: s.id, language: s.properties?.language || 'und', trackName: s.properties?.track_name || '', codec: s.codec || '' }))
+            subDetails: outSub.map((s, sOutIdx) => {
+                const origSub = effectiveSubIds[sOutIdx] !== undefined ? oldSubNameMap.get(effectiveSubIds[sOutIdx]) : (cleanedSrtAttachments[sOutIdx - effectiveSubIds.length]?.oldTrackName || '');
+                const tn = String(s.properties?.track_name || '');
+                return {
+                    id: s.id,
+                    language: s.properties?.language || 'und',
+                    oldName: origSub || '',
+                    newName: tn,
+                    trackName: tn,
+                    codec: s.codec || '',
+                    isSdh: /\bSDH\b/i.test(tn),
+                    isDefault: Boolean(s.properties?.default_track),
+                    isForced: Boolean(s.properties?.forced_track)
+                };
+            })
         };
         console.log(`[INTEGRITY OK] ${outName} -> ${(outputSize / 1048576).toFixed(1)} MB, ${outDurSec}s, tracks=${outTracks.length}`);
     } catch (intErr) {
