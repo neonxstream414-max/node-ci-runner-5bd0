@@ -215,7 +215,7 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
         /\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/i,
         /\bt\.me\/[a-z0-9_]+/i,
         /@[a-z0-9_]{4,}/i,
-        /\b(?:vegamovies|vegamoviez|rogmovies|hdhub4u|katmoviehd|mlwbd|1?tamilmv|filmyzilla|filmy4wap|bolly4u|moviesmod|uhdmovies|olamovies|mkvcinemas|desiremovies|9xmovies|ssrmovies|pagalmovies|downloadhub|cineb|hubcloud|hubdrive|nexdrive|hblinks)\b/i
+        /\b(?:vegamovies|vegamoviez|rogmovies|hdhub4u|katmoviehd|mlwbd|1?tamilmv|filmyzilla|filmy4wap|bolly4u|moviesmod|uhdmovies|olamovies|mkvcinemas|desiremovies|9xmovies|ssrmovies|pagalmovies|downloadhub|cineb|cinevood|movies4u|hubcloud|hubdrive|nexdrive|hblinks)\b/i
     ];
     for (const d of extraDomains) {
         if (d && typeof d === 'string' && d.trim()) {
@@ -369,8 +369,13 @@ function parseTitleAndYear(origBase) {
         .replace(/@[a-z0-9_]+/gi, ' ')
         .replace(/\s+/g, ' ');
 
-    // Find year (19xx or 20xx)
-    const yearMatch = s.match(/(?:^|[.\s_(-])((?:19|20)\d{2})(?:$|[.\s_)-])/);
+    // Find release year (19xx or 20xx) — use the LAST match so titles like "1917 (2019)" or "Blade Runner 2049 (2017)" keep the year in the title
+    const yearMatches = [...s.matchAll(/(?:^|[.\s_(-])((?:19|20)\d{2})(?=$|[.\s_)-])/g)];
+    let yearMatch = yearMatches.length ? yearMatches[yearMatches.length - 1] : null;
+    // If the only match is at the very start of the string (e.g. "1917.1080p") leaving an empty title, treat it as title, not year
+    if (yearMatch && yearMatch.index === 0 && yearMatches.length === 1) {
+        yearMatch = null;
+    }
     const year = yearMatch ? yearMatch[1] : '';
 
     // Take everything before the year (or before first technical/resolution token if no year)
@@ -404,13 +409,16 @@ function parseTitleAndYear(origBase) {
 function detectPlatformAndSource(origBase) {
     const platforms = [
         { rx: /\bAMZN\b/i, tag: 'AMZN' },
-        { rx: /\b(?:NF|NETFLIX)\b/i, tag: 'NF' },
-        { rx: /\b(?:DSNP|HOTSTAR|HS)\b/i, tag: 'DSNP' },
+        { rx: /\b(?:NF|NETFLIX)\b/, tag: 'NF' },
+        { rx: /\b(?:DSNP|HOTSTAR)\b/i, tag: 'DSNP' },
+        { rx: /\bHS\b/, tag: 'DSNP' },
         { rx: /\bZEE5\b/i, tag: 'ZEE5' },
         { rx: /\b(?:SONY|SONYLIV)\b/i, tag: 'SonyLIV' },
-        { rx: /\b(?:JC|JIOCINEMA)\b/i, tag: 'JC' },
+        { rx: /\bJIOCINEMA\b/i, tag: 'JC' },
+        { rx: /\bJC\b/, tag: 'JC' },
         { rx: /\b(?:ATVP|APPLETV)\b/i, tag: 'ATVP' },
-        { rx: /\b(?:HBO|HMAX|MAX)\b/i, tag: 'MAX' },
+        { rx: /\b(?:HBO|HMAX)\b/i, tag: 'MAX' },
+        { rx: /\bMAX\b/, tag: 'MAX' },
         { rx: /\bHULU\b/i, tag: 'HULU' },
         { rx: /\bBONGO\b/i, tag: 'Bongo' },
         { rx: /\bCHORKI\b/i, tag: 'Chorki' },
@@ -517,7 +525,7 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
             ['Arabic', /\b(?:arabic|ara)\b/i]
         ];
         for (const [langName, rx] of abbrMap) {
-            if (rx.test(origBase) && !langs.includes(langName)) {
+            if (rx.test(combinedHint) && !langs.includes(langName)) {
                 langs.push(langName);
             }
         }
