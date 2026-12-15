@@ -144,6 +144,7 @@ async function downloadInput(url, gdrive) {
         console.log('[DL] Trying aria2c for:', url);
         await runCmd('aria2c', [
             '-x', '16', '-s', '16', '-k', '1M',
+            '--max-tries=5', '--retry-wait=3', '--connect-timeout=20',
             '--check-certificate=false',
             '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36',
             '-d', WORK_DIR,
@@ -715,9 +716,9 @@ async function main() {
                     subtitleReport.kept.push({ id: sub.id, language: lang });
                     console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean text`);
                 }
-            } else if (trackMatch) {
-                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Non-text track with domain name', matchedSample: trackMatch });
-                console.log(`[SUB] Avoiding non-text #${sub.id} (${lang}) — domain in track name: ${trackMatch}`);
+            } else if (trackMatch || (subTracks.length > 1 && /ass|ssa|subrip|utf|srt|text/i.test(String(sub.codec || sub.properties?.codec_id || '')))) {
+                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: trackMatch ? `Domain in track name: ${trackMatch}` : 'Unreadable text subtitle track dropped', matchedSample: trackMatch || trackName || 'empty' });
+                console.log(`[SUB] Avoiding unreadable/promo #${sub.id} (${lang}) — ${trackMatch || trackName}`);
             } else {
                 cleanSubIds.push(sub.id);
                 subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
@@ -918,7 +919,7 @@ async function main() {
     // Generate & attach styled .ass branding subtitle track (0.1s soft-mux, zero re-encode)
     const totalCleanSubs = effectiveSubIds.length + cleanedSrtAttachments.length;
     const brandCfg = job.brandSubtitle || {};
-    if (brandCfg.enabled !== false && (!brandCfg.onlyIfNoSub || totalCleanSubs === 0)) {
+    if (brandCfg.enabled !== false) {
         try {
             let movDur = 0;
             try {
@@ -989,7 +990,8 @@ async function main() {
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
             fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
             const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
-            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', '0:yes', '--forced-track', '0:yes', brandAssPath);
+            const isBrandDefault = totalCleanSubs === 0 ? 'yes' : 'no';
+            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isBrandDefault}`, '--forced-track', `0:${isBrandDefault}`, brandAssPath);
         } catch (brandErr) {
             console.warn('[BRAND-SUB] Skipped:', brandErr.message);
         }
@@ -1085,17 +1087,24 @@ async function main() {
         for (let i = 0; i < job.multiLinks.length; i++) {
             const ml = job.multiLinks[i];
             if (!ml || !ml.url) continue;
-            try {
-                const res = await processMediaItem(ml.url, ml.customFileName || '', sharedFolderId, sharedAudioPart, i, job.multiLinks.length, ml.sourceMeta || null);
-                sharedFolderId = res.gdriveFolderId || sharedFolderId;
-                if (!sharedAudioPart && res.audioPart) sharedAudioPart = res.audioPart;
+            let itemRes = null;
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    itemRes = await processMediaItem(ml.url, ml.customFileName || '', sharedFolderId, sharedAudioPart, i, job.multiLinks.length, ml.sourceMeta || null);
+                    break;
+                } catch (itemErr) {
+                    console.error(`[MULTI] Link #${i + 1} attempt ${attempt} failed:`, itemErr.message);
+                    if (attempt < 2) await new Promise(r => setTimeout(r, 3000));
+                }
+            }
+            if (itemRes) {
+                sharedFolderId = itemRes.gdriveFolderId || sharedFolderId;
+                if (!sharedAudioPart && itemRes.audioPart) sharedAudioPart = itemRes.audioPart;
                 completedCount++;
                 if (pendingFinal) {
                     await report({ extraFileCompleted: pendingFinal });
                 }
-                pendingFinal = res;
-            } catch (itemErr) {
-                console.error(`[MULTI] Link #${i + 1} failed:`, itemErr.message);
+                pendingFinal = itemRes;
             }
         }
         if (!pendingFinal) throw new Error('All links in this folder failed');
