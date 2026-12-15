@@ -252,6 +252,7 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     // Handle raw .ass / .ssa subtitle format (Dialogue: lines have no blank lines between them)
     if (/^\[Script Info\]/im.test(raw) || /^Dialogue:/im.test(raw)) {
         const lines = raw.split('\n');
+        const headerLines = lines.filter(l => !/^Dialogue:/i.test(l));
         const dialogueLines = lines.filter(l => /^Dialogue:/i.test(l));
         const kept = [];
         const removedSamples = [];
@@ -264,7 +265,7 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
                 kept.push(dl);
             }
         }
-        return { total: dialogueLines.length, kept, removedSamples, isAss: true };
+        return { total: dialogueLines.length, kept, removedSamples, isAss: true, headerLines };
     }
 
     const blocks = raw.split(/\n\s*\n+/);
@@ -732,7 +733,7 @@ async function main() {
                 } catch {}
             }
             if (text) {
-                const { total, kept, removedSamples } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
+                const { total, kept, removedSamples, isAss, headerLines } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
                 const promoRatio = removedSamples.length / Math.max(1, total);
                 const isSpamTrack = removedSamples.length > 0 && (total <= 60 || kept.length < 80 || promoRatio > 0.25);
                 const textPreview = String(text || '')
@@ -746,8 +747,9 @@ async function main() {
                     subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, totalCues: total, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0], removedTextPreview: textPreview });
                     console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues, ${kept.length} clean) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
-                    const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
-                    fs.writeFileSync(cleanPath, kept.join('\n\n') + '\n', 'utf8');
+                    const cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
+                    const cleanBody = isAss ? [...(headerLines || []), ...kept].join('\n') + '\n' : kept.join('\n\n') + '\n';
+                    fs.writeFileSync(cleanPath, cleanBody, 'utf8');
                     cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
                     subtitleReport.kept.push({ id: sub.id, language: lang, trackName, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
                     console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
