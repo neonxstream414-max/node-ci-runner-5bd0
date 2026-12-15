@@ -719,30 +719,32 @@ async function main() {
                 const { total, kept, removedSamples } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
                 const promoRatio = removedSamples.length / Math.max(1, total);
                 const isSpamTrack = removedSamples.length > 0 && (total <= 60 || kept.length < 80 || promoRatio > 0.25);
+                const textPreview = String(text || '')
+                    .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, '')
+                    .replace(/^\d+\s*$/gm, '')
+                    .replace(/<[^>]+>|\{\\[^}]+\}/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim()
+                    .slice(0, 350);
                 if (isSpamTrack) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0] });
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, totalCues: total, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0], removedTextPreview: textPreview });
                     console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues, ${kept.length} clean) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
                     const cleanPath = path.join(WORK_DIR, `sub_${sub.id}_clean.srt`);
                     fs.writeFileSync(cleanPath, kept.join('\n\n') + '\n', 'utf8');
                     cleanedSrtAttachments.push({ path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '' });
-                    subtitleReport.kept.push({ id: sub.id, language: lang, note: `cleaned (${removedSamples.length} promo cues removed)` });
+                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
                     console.log(`[SUB] Cleaned #${sub.id} (${lang}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
-                } else if (trackMatch && total <= 60) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, reason: 'Short track with promo name', matchedSample: trackMatch });
-                    console.log(`[SUB] Avoiding short track #${sub.id} (${lang}, ${total} cues) — ${trackMatch}`);
                 } else {
-                    // Subtitle text itself has NO domains/promo — keep it! (mkvmerge replaces track_name with MovieHubBD.Com)
+                    // Subtitle text itself has NO domains/promo — ALWAYS keep it (even if trackName had VegaMovies; mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
-                    subtitleReport.kept.push({ id: sub.id, language: lang });
-                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean text`);
+                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, totalCues: total });
+                    console.log(`[SUB] Keeping #${sub.id} (${lang}) — clean text (${total} cues)`);
                 }
-            } else if (trackMatch || (subTracks.length > 1 && /ass|ssa|subrip|utf|srt|text/i.test(String(sub.codec || sub.properties?.codec_id || '')))) {
-                subtitleReport.avoided.push({ id: sub.id, language: lang, reason: trackMatch ? `Domain in track name: ${trackMatch}` : 'Unreadable text subtitle track dropped', matchedSample: trackMatch || trackName || 'empty' });
-                console.log(`[SUB] Avoiding unreadable/promo #${sub.id} (${lang}) — ${trackMatch || trackName}`);
             } else {
+                // Could not extract text (e.g. PGS/VobSub image sub) — NEVER drop just because of trackName! Keep safely.
                 cleanSubIds.push(sub.id);
-                subtitleReport.kept.push({ id: sub.id, language: lang, note: 'non-text/kept' });
+                subtitleReport.kept.push({ id: sub.id, language: lang, trackName, note: 'non-text/kept safely' });
             }
         }
     }
@@ -1036,6 +1038,18 @@ async function main() {
     if (outputSize < 5 * 1024 * 1024) {
         throw new Error(`Post-remux integrity check failed: output file too small (${outputSize} bytes)`);
     }
+    let trackAudit = {
+        input: {
+            video: videoTracks.length,
+            audio: audioTracks.length,
+            audioLangs: audioTracks.map(a => a.properties?.language || 'und'),
+            subs: subTracks.length,
+            subDetails: subTracks.map(s => ({ id: s.id, language: s.properties?.language || 'und', trackName: s.properties?.track_name || '', codec: s.codec || '' }))
+        },
+        output: null,
+        keptSubs: subtitleReport.kept,
+        removedSubs: subtitleReport.avoided
+    };
     try {
         const { out: outJsonRaw } = await runCmd('mkvmerge', ['-J', outputPath]);
         const outInfo = JSON.parse(outJsonRaw);
@@ -1050,6 +1064,16 @@ async function main() {
         if (movDurationSec > 60 && outDurSec > 0 && Math.abs(outDurSec - movDurationSec) > 15) {
             throw new Error(`Post-remux integrity check failed: duration mismatch (in=${movDurationSec}s, out=${outDurSec}s)`);
         }
+        const outVid = outTracks.filter(t => t.type === 'video');
+        const outAud = outTracks.filter(t => t.type === 'audio');
+        const outSub = outTracks.filter(t => t.type === 'subtitles');
+        trackAudit.output = {
+            video: outVid.length,
+            audio: outAud.length,
+            audioLangs: outAud.map(a => a.properties?.language || 'und'),
+            subs: outSub.length,
+            subDetails: outSub.map(s => ({ id: s.id, language: s.properties?.language || 'und', trackName: s.properties?.track_name || '', codec: s.codec || '' }))
+        };
         console.log(`[INTEGRITY OK] ${outName} -> ${(outputSize / 1048576).toFixed(1)} MB, ${outDurSec}s, tracks=${outTracks.length}`);
     } catch (intErr) {
         if (String(intErr.message || '').includes('Post-remux integrity check failed')) throw intErr;
@@ -1112,6 +1136,7 @@ async function main() {
         sourceMeta: { ...(itemSourceMeta || {}), finalUrl: (itemSourceMeta && itemSourceMeta.finalUrl) || itemUrl || null },
         outputSize,
         sourceHeight,
+        trackAudit,
         gdriveFolderId: folder.id,
         gdriveFolderName: folder.name,
         gdriveFolderUrl: folder.webViewLink || `https://drive.google.com/drive/folders/${folder.id}`,
