@@ -202,12 +202,13 @@ async function loadWorldTldSet() {
 }
 
 function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
-    // Strip SRT timestamps, HTML/ASS tags, and zero-width chars before scanning
+    // Strip SRT timestamps, HTML/ASS tags WITHOUT inserting spaces (so rainbow <font>V<font>e<font>g<font>a reconstructs!)
     const cleaned = String(text || '')
         .replace(/\u200B|\u200C|\u200D|\uFEFF/g, '')
         .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\{\\[^}]+\}/g, ' ');
+        .replace(/<[^>]+>/g, '')
+        .replace(/\{\\[^}]+\}/g, '');
+    const collapsed = cleaned.replace(/\s+/g, '');
 
     const directPatterns = [
         /https?:\/\/[^\s<>"]+/i,
@@ -223,7 +224,7 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
         }
     }
     for (const rx of directPatterns) {
-        const m = cleaned.match(rx);
+        const m = cleaned.match(rx) || collapsed.match(rx);
         if (m) return m[0];
     }
 
@@ -246,7 +247,7 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
 
 function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     const raw = String(srtText || '').replace(/\r\n/g, '\n').trim();
-    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|official\s+telegram|visit\s+(?:us|our)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
+    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|official\s+telegram|visit\s*(?:&|and)?\s*(?:us|our|support)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
 
     // Handle raw .ass / .ssa subtitle format (Dialogue: lines have no blank lines between them)
     if (/^\[Script Info\]/im.test(raw) || /^Dialogue:/im.test(raw)) {
@@ -722,7 +723,7 @@ async function main() {
                 const textPreview = String(text || '')
                     .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, '')
                     .replace(/^\d+\s*$/gm, '')
-                    .replace(/<[^>]+>|\{\\[^}]+\}/g, ' ')
+                    .replace(/<[^>]+>|\{\\[^}]+\}/g, '')
                     .replace(/\s+/g, ' ')
                     .trim()
                     .slice(0, 350);
