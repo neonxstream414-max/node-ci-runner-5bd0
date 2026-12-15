@@ -245,8 +245,28 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
 }
 
 function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
-    const blocks = String(srtText || '').replace(/\r\n/g, '\n').trim().split(/\n\s*\n+/);
+    const raw = String(srtText || '').replace(/\r\n/g, '\n').trim();
     const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|official\s+telegram|visit\s+(?:us|our)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
+
+    // Handle raw .ass / .ssa subtitle format (Dialogue: lines have no blank lines between them)
+    if (/^\[Script Info\]/im.test(raw) || /^Dialogue:/im.test(raw)) {
+        const lines = raw.split('\n');
+        const dialogueLines = lines.filter(l => /^Dialogue:/i.test(l));
+        const kept = [];
+        const removedSamples = [];
+        for (const dl of dialogueLines) {
+            const domainHit = scanSubtitleTextForDomains(dl, extraDomains, worldTlds);
+            const promoHit = promoRx.test(dl);
+            if (domainHit || promoHit) {
+                removedSamples.push(domainHit || 'promo-text');
+            } else {
+                kept.push(dl);
+            }
+        }
+        return { total: dialogueLines.length, kept, removedSamples, isAss: true };
+    }
+
+    const blocks = raw.split(/\n\s*\n+/);
     const kept = [];
     const removedSamples = [];
     for (const blk of blocks) {
@@ -258,7 +278,7 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
             kept.push(blk);
         }
     }
-    return { total: blocks.length, kept, removedSamples };
+    return { total: blocks.length, kept, removedSamples, isAss: false };
 }
 
 async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
@@ -438,7 +458,8 @@ function detectVideoCodecTag(videoTracks, origBase) {
     return '';
 }
 
-function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '', tmdbMeta = null, csvMeta = null }) {
+function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount, prefix, hintAudioPart = '', tmdbMeta = null, csvMeta = null, sourceMeta = null }) {
+    const combinedHint = [origBase, sourceMeta?.downloadedFilename || '', sourceMeta?.advertised || '', csvMeta?.postTitle || ''].filter(Boolean).join(' ');
     let { title, year } = parseTitleAndYear(origBase);
     const isCdnOrHexHash = /^[0-9a-f]{16,}$/i.test(title.replace(/\s+/g, '')) || (/^[A-Za-z0-9_-]{18,}$/.test(String(origBase || '')) && !/[.\s]/.test(String(origBase || '')));
     if ((!title || isCdnOrHexHash || /^video$/i.test(title)) && (tmdbMeta?.title || csvMeta?.title)) {
@@ -507,9 +528,9 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
     else if (hintAudioPart) audioPart = hintAudioPart;
     else if (/dual[.\s_-]*audio/i.test(origBase)) audioPart = 'Dual Audio';
 
-    const platformSource = detectPlatformAndSource(origBase);
-    const audioCodec = detectAudioCodecTag(audioTracks, origBase);
-    const videoCodec = detectVideoCodecTag(videoTracks, origBase);
+    const platformSource = detectPlatformAndSource(combinedHint);
+    const audioCodec = detectAudioCodecTag(audioTracks, combinedHint);
+    const videoCodec = detectVideoCodecTag(videoTracks, combinedHint);
     const subTag = cleanSubCount >= 2 ? 'MSub' : (cleanSubCount === 1 ? 'ESub' : '');
 
     const cleanTitleCapped = title.length > 80 ? title.slice(0, 80).replace(/\s+\S*$/, '').trim() : title;
@@ -804,7 +825,8 @@ async function main() {
         prefix: job.filenamePrefix || '',
         hintAudioPart: hintAudioPart || job.hintAudioPart || '',
         tmdbMeta: job.tmdb || null,
-        csvMeta: job.csvMeta || null
+        csvMeta: job.csvMeta || null,
+        sourceMeta: itemSourceMeta || null
     });
     const outName = itemCustomName
         ? (itemCustomName.endsWith('.mkv') ? itemCustomName : `${itemCustomName}.mkv`)
@@ -1011,6 +1033,28 @@ async function main() {
     });
 
     const outputSize = fs.statSync(outputPath).size;
+    if (outputSize < 5 * 1024 * 1024) {
+        throw new Error(`Post-remux integrity check failed: output file too small (${outputSize} bytes)`);
+    }
+    try {
+        const { out: outJsonRaw } = await runCmd('mkvmerge', ['-J', outputPath]);
+        const outInfo = JSON.parse(outJsonRaw);
+        const outTracks = Array.isArray(outInfo.tracks) ? outInfo.tracks : [];
+        if (!outTracks.some(t => t.type === 'video')) {
+            throw new Error('Post-remux integrity check failed: missing video track');
+        }
+        if (effectiveAudioTracks.length > 0 && !outTracks.some(t => t.type === 'audio')) {
+            throw new Error('Post-remux integrity check failed: missing audio track');
+        }
+        const outDurSec = Math.round(Number(outInfo?.container?.properties?.duration || 0) / 1e9) || 0;
+        if (movDurationSec > 60 && outDurSec > 0 && Math.abs(outDurSec - movDurationSec) > 15) {
+            throw new Error(`Post-remux integrity check failed: duration mismatch (in=${movDurationSec}s, out=${outDurSec}s)`);
+        }
+        console.log(`[INTEGRITY OK] ${outName} -> ${(outputSize / 1048576).toFixed(1)} MB, ${outDurSec}s, tracks=${outTracks.length}`);
+    } catch (intErr) {
+        if (String(intErr.message || '').includes('Post-remux integrity check failed')) throw intErr;
+        console.warn('[INTEGRITY WARN] mkvmerge -J check warning:', intErr.message);
+    }
     await report({ status: 'uploading', progress: scalePct(80), step: `${prefixTag}Creating GDrive folder & uploading (0%)...` });
 
     let folder = null;
