@@ -283,14 +283,19 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     return { total: blocks.length, kept, removedSamples, isAss: false };
 }
 
-function detectIsSdh(track, subText = '') {
-    if (track?.properties?.flag_hearing_impaired === true) return true;
-    const tn = String(track?.properties?.track_name || '');
-    if (/\b(?:sdh|hi|hearing[\s._-]*impaired)\b/i.test(tn)) return true;
-    if (!subText) return false;
+function getSdhStats(track, subText = '') {
+    const explicit = track?.properties?.flag_hearing_impaired === true ||
+        /\b(?:sdh|hi|hearing[\s._-]*impaired)\b/i.test(String(track?.properties?.track_name || ''));
+    if (!subText) return { explicit, sdhCount: 0, cueCount: 0 };
     const sdhMatches = String(subText).match(/♪|♫|\[(?:[a-z][a-z\s,'-]{2,28})\]|\((?:music|sighs?|groans?|chuckles?|laughs?|laughter|applause|coughs?|panting|screaming|whispering|thunder|knocking|ringing|footsteps|door\s+\w+)\)/gi) || [];
     const cueCount = (String(subText).match(/-->|^Dialogue:/gim) || []).length;
-    return sdhMatches.length >= 8 || (sdhMatches.length >= 5 && cueCount > 0 && (sdhMatches.length / cueCount) >= 0.08);
+    return { explicit, sdhCount: sdhMatches.length, cueCount };
+}
+
+function detectIsSdh(track, subText = '') {
+    const st = getSdhStats(track, subText);
+    if (st.explicit) return true;
+    return st.sdhCount >= 25 || (st.sdhCount >= 12 && st.cueCount > 0 && (st.sdhCount / st.cueCount) >= 0.08);
 }
 
 async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec, origHint = '') {
@@ -719,6 +724,7 @@ async function main() {
     }
 
     const subSdhMap = new Map();
+    const subStatsList = [];
     const oldAudioNameMap = new Map(audioTracks.map((a, i) => [i, String(a.properties?.track_name || '')]));
     const oldSubNameMap = new Map(subTracks.map((s) => [s.id, String(s.properties?.track_name || '')]));
 
@@ -748,6 +754,7 @@ async function main() {
                 } catch {}
             }
             if (text) {
+                const sdhStats = getSdhStats(sub, text);
                 const isSdh = detectIsSdh(sub, text);
                 const { total, kept, removedSamples, isAss, headerLines } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
                 const promoRatio = removedSamples.length / Math.max(1, total);
@@ -766,13 +773,16 @@ async function main() {
                     const cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
                     const cleanBody = isAss ? [...(headerLines || []), ...kept].join('\n') + '\n' : kept.join('\n\n') + '\n';
                     fs.writeFileSync(cleanPath, cleanBody, 'utf8');
-                    cleanedSrtAttachments.push({ origId: sub.id, path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '', oldTrackName: trackName, isSdh });
+                    const att = { origId: sub.id, path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '', oldTrackName: trackName, isSdh };
+                    cleanedSrtAttachments.push(att);
+                    subStatsList.push({ id: sub.id, lang: att.language, stats: sdhStats, att });
                     subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
                     console.log(`[SUB] Cleaned #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
                 } else {
                     // Subtitle text itself has NO domains/promo — ALWAYS keep it (even if trackName had VegaMovies; mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
                     subSdhMap.set(sub.id, isSdh);
+                    subStatsList.push({ id: sub.id, lang, stats: sdhStats, att: null });
                     subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total });
                     console.log(`[SUB] Keeping #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — clean text (${total} cues)`);
                 }
@@ -782,6 +792,27 @@ async function main() {
                 cleanSubIds.push(sub.id);
                 subSdhMap.set(sub.id, isSdh);
                 subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, note: 'non-text/kept safely' });
+            }
+        }
+        // Relative SDH disambiguation when 2+ subtitles share the same language (e.g. Normal vs SDH)
+        const byLang = new Map();
+        for (const item of subStatsList) {
+            const arr = byLang.get(item.lang) || [];
+            arr.push(item);
+            byLang.set(item.lang, arr);
+        }
+        for (const [, group] of byLang.entries()) {
+            if (group.length < 2) continue;
+            if (group.some(g => g.stats.explicit)) continue;
+            const counts = group.map(g => g.stats.sdhCount);
+            const minCount = Math.min(...counts);
+            const maxCount = Math.max(...counts);
+            if (maxCount >= 20 && maxCount >= Math.max(minCount * 1.5, minCount + 12)) {
+                for (const g of group) {
+                    const isTrueSdh = g.stats.sdhCount >= Math.max(minCount * 1.5, minCount + 12) && g.stats.sdhCount >= 20;
+                    if (g.att) g.att.isSdh = isTrueSdh;
+                    else subSdhMap.set(g.id, isTrueSdh);
+                }
             }
         }
     }
