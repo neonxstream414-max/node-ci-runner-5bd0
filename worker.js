@@ -1132,6 +1132,11 @@ async function main() {
         supportsAllDrives: true
     });
 
+    const uploadedSize = Number(uploaded?.data?.size || 0);
+    if (outputSize > 0 && uploadedSize > 0 && uploadedSize !== outputSize) {
+        throw new Error(`GDrive upload size mismatch: expected ${outputSize} bytes, got ${uploadedSize} bytes`);
+    }
+
     // Make folder & file viewable by link
     try {
         await drive.permissions.create({ fileId: folder.id, requestBody: { role: 'reader', type: 'anyone' }, supportsAllDrives: true });
