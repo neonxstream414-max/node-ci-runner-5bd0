@@ -1032,8 +1032,7 @@ async function main() {
             const brandAssPath = path.join(WORK_DIR, 'brand_sub.ass');
             fs.writeFileSync(brandAssPath, assLines.join('\n') + '\n', 'utf8');
             const trackTitle = siteName ? `${siteName} [Info]` : 'MovieHubBD.Com [Info]';
-            const isBrandDefault = totalCleanSubs === 0 ? 'yes' : 'no';
-            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', `0:${isBrandDefault}`, '--forced-track', `0:${isBrandDefault}`, brandAssPath);
+            args.push('--language', '0:ben', '--track-name', `0:${trackTitle}`, '--default-track', '0:yes', '--forced-track', '0:yes', brandAssPath);
         } catch (brandErr) {
             console.warn('[BRAND-SUB] Skipped:', brandErr.message);
         }
