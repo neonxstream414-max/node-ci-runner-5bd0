@@ -282,7 +282,7 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     return { total: blocks.length, kept, removedSamples, isAss: false };
 }
 
-async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
+async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec, origHint = '') {
     const clipPath = path.join(WORK_DIR, `clip_${audioIdx}.wav`);
     const pyPath = path.join(WORK_DIR, 'detect_lang.py');
     const offsets = durationSec > 2600
@@ -294,12 +294,15 @@ async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
         const pyCode = [
             'import sys',
             'from faster_whisper import WhisperModel',
-            'm = WhisperModel("tiny", device="cpu", compute_type="int8")',
+            'm = WhisperModel("base", device="cpu", compute_type="int8")',
             '_, info = m.transcribe(sys.argv[1], vad_filter=True)',
             'print(f"{info.language}:{info.language_probability:.3f}")'
         ].join('\n');
         fs.writeFileSync(pyPath, pyCode, 'utf8');
-        const isoMap = { hi: 'hin', en: 'eng', bn: 'ben', ta: 'tam', te: 'tel', ml: 'mal', kn: 'kan', pa: 'pan', mr: 'mar', gu: 'guj', ko: 'kor', ja: 'jpn', zh: 'chi', es: 'spa', fr: 'fre', ru: 'rus', ar: 'ara' };
+        const isExplicitUrdu = /\burdu\b/i.test(String(origHint || ''));
+        const isoMap = { hi: 'hin', ur: (isExplicitUrdu ? 'urd' : 'hin'), en: 'eng', bn: 'ben', ta: 'tam', te: 'tel', ml: 'mal', kn: 'kan', pa: 'pan', mr: 'mar', gu: 'guj', ko: 'kor', ja: 'jpn', zh: 'chi', es: 'spa', fr: 'fre', ru: 'rus', ar: 'ara' };
+        let bestLang = '';
+        let bestProb = 0;
         for (const ss of offsets) {
             try { if (fs.existsSync(clipPath)) fs.unlinkSync(clipPath); } catch {}
             await runCmd('ffmpeg', ['-y', '-v', 'error', '-ss', String(ss), '-t', '25', '-i', inputPath, '-map', `0:a:${audioIdx}`, '-ac', '1', '-ar', '16000', '-f', 'wav', clipPath]);
@@ -307,12 +310,16 @@ async function detectAudioLangWithWhisper(inputPath, audioIdx, durationSec) {
             const { out } = await runCmd('python3', [pyPath, clipPath]);
             const [code, probStr] = String(out || '').trim().split(':');
             const prob = parseFloat(probStr || '0');
-            console.log(`[WHISPER] Audio #${audioIdx} @${ss}s -> ${code} (prob=${prob})`);
-            if (prob >= 0.70 && isoMap[code]) {
-                return isoMap[code];
+            console.log(`[WHISPER-BASE] Audio #${audioIdx} @${ss}s -> ${code} (prob=${prob})`);
+            if (isoMap[code]) {
+                if (prob >= 0.70) return isoMap[code];
+                if (prob > bestProb) {
+                    bestProb = prob;
+                    bestLang = isoMap[code];
+                }
             }
         }
-        return '';
+        return bestProb >= 0.55 ? bestLang : '';
     } catch (e) {
         console.warn(`[WHISPER] Skipped #${audioIdx}:`, e.message);
         return '';
@@ -691,7 +698,7 @@ async function main() {
                 at.properties.language = matchedFromName[1];
                 console.log(`[AUDIO] #${aIdx} inferred from track_name "${tName}" -> ${matchedFromName[1]}`);
             } else {
-                const detected = await detectAudioLangWithWhisper(inputPath, aIdx, movDurationSec);
+                const detected = await detectAudioLangWithWhisper(inputPath, aIdx, movDurationSec, path.basename(inputPath));
                 if (detected) {
                     at.properties = at.properties || {};
                     at.properties.language = detected;
