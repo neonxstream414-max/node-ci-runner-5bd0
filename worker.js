@@ -1189,18 +1189,26 @@ async function main() {
         }
     }
     let lastMkvReport = 0;
-    await runCmd('mkvmerge', args, (chunk) => {
-        const m = chunk.match(/Progress:\s*(\d+)%/i);
-        if (m) {
-            const mkvPct = parseInt(m[1], 10);
-            const now = Date.now();
-            if (now - lastMkvReport > 1500) {
-                lastMkvReport = now;
-                const pct = scalePct(60 + Math.round((mkvPct / 100) * 20));
-                report({ status: 'remuxing', progress: pct, step: `${prefixTag}Remuxing MKV (${mkvPct}%)...` });
+    try {
+        await runCmd('mkvmerge', args, (chunk) => {
+            const m = chunk.match(/Progress:\s*(\d+)%/i);
+            if (m) {
+                const mkvPct = parseInt(m[1], 10);
+                const now = Date.now();
+                if (now - lastMkvReport > 1500) {
+                    lastMkvReport = now;
+                    const pct = scalePct(60 + Math.round((mkvPct / 100) * 20));
+                    report({ status: 'remuxing', progress: pct, step: `${prefixTag}Remuxing MKV (${mkvPct}%)...` });
+                }
             }
-        }
-    });
+        });
+    } catch (mkvErr) {
+        const isWarnOnly = /exited with code 1\b/i.test(String(mkvErr.message || '')) &&
+            fs.existsSync(outputPath) &&
+            fs.statSync(outputPath).size >= 5 * 1024 * 1024;
+        if (!isWarnOnly) throw mkvErr;
+        console.warn('[MKVMERGE WARN] Completed with exit code 1 warnings, verifying output file...');
+    }
 
     const outputSize = fs.statSync(outputPath).size;
     if (outputSize < 5 * 1024 * 1024) {
