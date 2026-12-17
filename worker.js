@@ -25,14 +25,51 @@ const LANG_NAMES = {
     fre: 'French', fra: 'French', fr: 'French', ger: 'German', deu: 'German', de: 'German',
     ara: 'Arabic', ar: 'Arabic', rus: 'Russian', ru: 'Russian',
     por: 'Portuguese', pt: 'Portuguese', ita: 'Italian', it: 'Italian',
-    tur: 'Turkish', tr: 'Turkish', ind: 'Indonesian', id: 'Indonesian'
+    tur: 'Turkish', tr: 'Turkish', ind: 'Indonesian', id: 'Indonesian',
+    hun: 'Hungarian', hu: 'Hungarian', tha: 'Thai', th: 'Thai',
+    vie: 'Vietnamese', vi: 'Vietnamese', pol: 'Polish', pl: 'Polish',
+    dut: 'Dutch', nld: 'Dutch', nl: 'Dutch', per: 'Persian', fas: 'Persian', fa: 'Persian',
+    guj: 'Gujarati', gu: 'Gujarati', nep: 'Nepali', ne: 'Nepali',
+    ukr: 'Ukrainian', uk: 'Ukrainian', rum: 'Romanian', ron: 'Romanian', ro: 'Romanian',
+    cze: 'Czech', ces: 'Czech', cs: 'Czech', gre: 'Greek', ell: 'Greek', el: 'Greek',
+    heb: 'Hebrew', he: 'Hebrew', swe: 'Swedish', sv: 'Swedish',
+    nor: 'Norwegian', nob: 'Norwegian', nno: 'Norwegian', no: 'Norwegian',
+    dan: 'Danish', da: 'Danish', fin: 'Finnish', fi: 'Finnish',
+    may: 'Malay', msa: 'Malay', ms: 'Malay', fil: 'Filipino', tgl: 'Tagalog', tl: 'Tagalog',
+    srp: 'Serbian', sr: 'Serbian', hrv: 'Croatian', hr: 'Croatian',
+    bul: 'Bulgarian', bg: 'Bulgarian', slo: 'Slovak', slk: 'Slovak', sk: 'Slovak',
+    slv: 'Slovenian', sl: 'Slovenian', cat: 'Catalan', ca: 'Catalan',
+    lat: 'Latin', la: 'Latin', swa: 'Swahili', sw: 'Swahili',
+    ice: 'Icelandic', isl: 'Icelandic', is: 'Icelandic',
+    lit: 'Lithuanian', lt: 'Lithuanian', lav: 'Latvian', lv: 'Latvian',
+    est: 'Estonian', et: 'Estonian', geo: 'Georgian', kat: 'Georgian', ka: 'Georgian',
+    arm: 'Armenian', hye: 'Armenian', hy: 'Armenian', aze: 'Azerbaijani', az: 'Azerbaijani',
+    kaz: 'Kazakh', kk: 'Kazakh', uzb: 'Uzbek', uz: 'Uzbek',
+    sin: 'Sinhala', si: 'Sinhala', mya: 'Burmese', bur: 'Burmese', my: 'Burmese',
+    khm: 'Khmer', km: 'Khmer', lao: 'Lao', lo: 'Lao',
+    amh: 'Amharic', am: 'Amharic', afr: 'Afrikaans', af: 'Afrikaans',
+    gle: 'Irish', ga: 'Irish', wel: 'Welsh', cym: 'Welsh', cy: 'Welsh',
+    alb: 'Albanian', sqi: 'Albanian', sq: 'Albanian', mac: 'Macedonian', mkd: 'Macedonian', mk: 'Macedonian',
+    bos: 'Bosnian', bs: 'Bosnian', mon: 'Mongolian', mn: 'Mongolian',
+    ori: 'Oriya', or: 'Oriya', asm: 'Assamese', as: 'Assamese', bho: 'Bhojpuri'
 };
 
+let _langIntl = null;
 function langDisplayName(code) {
     if (!code) return '';
     const c = String(code).toLowerCase().trim();
-    if (c === 'und' || c === 'unknown') return '';
-    return LANG_NAMES[c] || c.toUpperCase();
+    if (c === 'und' || c === 'unknown' || c === 'mul' || c === 'zxx') return '';
+    if (LANG_NAMES[c]) return LANG_NAMES[c];
+    try {
+        if (!_langIntl && typeof Intl !== 'undefined' && Intl.DisplayNames) {
+            _langIntl = new Intl.DisplayNames(['en'], { type: 'language' });
+        }
+        if (_langIntl && /^[a-z]{2,3}$/.test(c)) {
+            const name = _langIntl.of(c);
+            if (name && name.toLowerCase() !== c) return name;
+        }
+    } catch {}
+    return c.toUpperCase();
 }
 
 async function report(payload) {
@@ -139,12 +176,17 @@ async function downloadInput(url, gdrive) {
         if (files.length > 0) return path.join(WORK_DIR, files[0]);
     }
 
-    // 2. Direct HTTP / aria2c
+    // 2. Direct HTTP / aria2c (cap Google URLs to 4 connections to avoid HTTP 429)
     try {
         console.log('[DL] Trying aria2c for:', url);
+        const isGoogleDl = /googleusercontent.com|drive.google.com/i.test(url);
         await runCmd('aria2c', [
-            '-x', '16', '-s', '16', '-k', '1M',
-            '--max-tries=5', '--retry-wait=3', '--connect-timeout=20',
+            '-x', isGoogleDl ? '4' : '16',
+            '-s', isGoogleDl ? '4' : '16',
+            '-k', '1M',
+            '--max-tries=5',
+            isGoogleDl ? '--retry-wait=5' : '--retry-wait=3',
+            '--connect-timeout=20',
             '--check-certificate=false',
             '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36',
             '-d', WORK_DIR,
@@ -164,6 +206,9 @@ async function downloadInput(url, gdrive) {
     console.log('[DL] Trying yt-dlp for:', url);
     await runCmd('yt-dlp', [
         '--no-warnings',
+        '--retries', '5',
+        '--retry-sleep', '3',
+        '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         '--trim-filenames', '150',
         '-f', 'bestvideo+bestaudio/best',
         '--merge-output-format', 'mkv',
@@ -246,8 +291,8 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
 }
 
 function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
-    const raw = String(srtText || '').replace(/\r\n/g, '\n').trim();
-    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:us|our|telegram)|official\s+telegram|visit\s*(?:&|and)?\s*(?:us|our|support)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
+    const raw = String(srtText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+    const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:our\s+)?(?:telegram|t\.me|channel|group|discord|whatsapp)|join\s+us\s+(?:on|at)\s+(?:telegram|t\.me|http|www|@)|official\s+telegram|visit\s+(?:our\s+)?(?:website|site|telegram|channel)|visit\s+us\s+(?:on|at)\s+(?:http|www)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
 
     // Handle raw .ass / .ssa subtitle format (Dialogue: lines have no blank lines between them)
     if (/^\[Script Info\]/im.test(raw) || /^Dialogue:/im.test(raw)) {
@@ -269,18 +314,27 @@ function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     }
 
     const blocks = raw.split(/\n\s*\n+/);
+    const tsRx = /\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/;
     const kept = [];
     const removedSamples = [];
+    let total = 0;
     for (const blk of blocks) {
+        const lines = blk.split('\n').map(l => l.trimEnd());
+        const tsIdx = lines.findIndex(l => tsRx.test(l));
+        if (tsIdx === -1) continue;
+        total++;
         const domainHit = scanSubtitleTextForDomains(blk, extraDomains, worldTlds);
         const promoHit = promoRx.test(blk);
         if (domainHit || promoHit) {
             removedSamples.push(domainHit || 'promo-text');
         } else {
-            kept.push(blk);
+            const cueBody = lines.slice(tsIdx).join('\n').trim();
+            if (cueBody) {
+                kept.push(`${kept.length + 1}\n${cueBody}`);
+            }
         }
     }
-    return { total: blocks.length, kept, removedSamples, isAss: false };
+    return { total, kept, removedSamples, isAss: false };
 }
 
 function getSdhStats(track, subText = '') {
@@ -369,6 +423,10 @@ function deriveFolderName(fileName, cleanTitleYear = null) {
         return cleanTitleYear.year ? `${seriesBase} (${cleanTitleYear.year})` : seriesBase;
     }
     let base = path.basename(fileName, path.extname(fileName));
+    const parsed = parseTitleAndYear(base);
+    if (parsed && parsed.title) {
+        return parsed.year ? `${parsed.title} (${parsed.year})` : parsed.title;
+    }
     const yearMatch = base.match(/^(.+?)[.\s_-]*\(?((?:19|20)\d{2})\)?/);
     if (yearMatch) {
         const title = yearMatch[1].replace(/\./g, ' ').replace(/[_-]+/g, ' ').trim();
@@ -379,15 +437,16 @@ function deriveFolderName(fileName, cleanTitleYear = null) {
 
 function parseTitleAndYear(origBase) {
     let s = String(origBase || '')
-        // Strip leading [site.com]
+        // Strip leading [site.com] or (site.com) (require at least one letter so (2026) is never stripped)
         .replace(/^\[[^\]]+\]\s*[-_–—.]*\s*/i, '')
+        .replace(/^\([^)]*[a-z][^)]*\)\s*[-_–—.]*\s*/i, '')
         // Strip leading www.domain.tld followed by separator/space (never dot-joined title words!)
         .replace(/^www\.[a-z0-9-]+\.[a-z]{2,15}(?:\s*[-_–—]+\s*|\s+)/i, '')
         // Strip leading domain.tld ONLY when followed by explicit dash/underscore separator (e.g. "HDHub4u.Ms - ", "1TamilMV.zip - ")
         // Never strip dot-separated English title words like "How.to.Make" or "Lost.in.Space"!
-        .replace(/^[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|pk|bd|uk|us|ru|icu|cfd|sbs|ms|sh|bz|co|ai|st|sx|eu|click|link|shop|store|fun|space|tech|mov|cam|tube|stream|watch)\s*[-_–—]+\s*/i, '')
-        // Strip leading site/group name without TLD (e.g. "Vegamovies - ", "1TamilMV - ", "HDHub4u_")
-        .replace(/^(?:vegamovies|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|yts)\s*[-_–—.:]+\s*/i, '')
+        .replace(/^[a-z0-9-]+\.(?:com|net|org|in|cc|cv|lol|top|xyz|club|vip|pro|me|tv|zip|nl|boo|one|info|biz|site|online|live|io|ws|fm|to|gg|pk|bd|uk|us|ru|icu|cfd|sbs|ms|sh|bz|co|ai|st|sx|eu|foo|mom|dad|bar|ink|lat|pet|pics|art|best|uno|cyou|bond|quest|rest|fit|run|wiki|news|blog|zone|world|press|media|center|digital|network|systems|cloud|click|link|shop|store|fun|space|tech|mov|cam|tube|stream|watch)\s*[-_–—]+\s*/i, '')
+        // Strip leading known site/group name with optional .tld (e.g. "Vegamovies - ", "Vegamoviez.Foo.", "Movies4u.Foo.", "HDHub4u.Ms_")
+        .replace(/^(?:vegamovies|vegamoviez|movies4u|1?tamilmv|katmoviehd|mlwbd|movierulz|filmyzilla|filmy4wap|hdhub4u|bolly4u|9xmovies|ssrmovies|pagalmovies|desiremovies|mkvcinemas|downloadhub|olamovies|uhdmovies|moviesmod|topmovies|cineb|cinevood|rogmovies|extramovies|skymovieshd|worldfree4u|khatrimaza|jalshamoviez|yts|hubcloud|hubdrive|nexdrive|hblinks)(?:\.[a-z0-9]{2,15})?\s*(?:[-_–—.:]+|\s+)\s*/i, '')
         // Strip trailing @handle or -Group.tld
         .replace(/@[a-z0-9_]+/gi, ' ')
         .replace(/\s+/g, ' ');
@@ -508,7 +567,7 @@ function buildSmartFilename({ origBase, videoTracks, audioTracks, cleanSubCount,
     const h = parseInt(dimParts[1] || '0', 10);
     let resolution = '';
     if (w >= 3800 || h >= 2000) resolution = '2160p';
-    else if (w >= 1900 || h >= 1000) resolution = '1080p';
+    else if (w >= 1800 || h >= 1000) resolution = '1080p';
     else if (w >= 1260 || h >= 700) resolution = '720p';
     else if (w > 0 || h > 0) resolution = '480p';
     else {
@@ -619,10 +678,24 @@ async function main() {
     const startedAt = Date.now();
     await report({ status: 'running', progress: 10, step: 'Fetching job configuration...' });
 
-    const jobRes = await axios.get(
-        `${CALLBACK_BASE}/api/github/worker/job/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
-        { timeout: 20000 }
-    );
+    let jobRes = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+            jobRes = await axios.get(
+                `${CALLBACK_BASE}/api/github/worker/job/${JOB_ID}?token=${encodeURIComponent(JOB_TOKEN)}`,
+                { timeout: 20000 }
+            );
+            break;
+        } catch (err) {
+            const st = err.response?.status || 0;
+            if (attempt < 4 && (st === 404 || st >= 500 || !st)) {
+                console.warn(`[JOB FETCH RETRY ${attempt + 1}/4] status=${st || err.code} — retrying in 2.5s...`);
+                await new Promise(r => setTimeout(r, 2500));
+                continue;
+            }
+            throw err;
+        }
+    }
     const job = jobRes.data;
     const isEncodeStage = String(job.stage || 'remux').startsWith('encode_');
 
@@ -681,7 +754,7 @@ async function main() {
     let sourceHeight = rawHeight;
     if (sourceWidth >= 3800 || rawHeight >= 2000) sourceHeight = 2160;
     else if (sourceWidth >= 2500 || rawHeight >= 1400) sourceHeight = 1440;
-    else if (sourceWidth >= 1900 || rawHeight >= 1000) sourceHeight = 1080;
+    else if (sourceWidth >= 1800 || rawHeight >= 1000) sourceHeight = 1080;
     else if (sourceWidth >= 1260 || rawHeight >= 700) sourceHeight = 720;
     else if (sourceWidth > 0 || rawHeight > 0) sourceHeight = 480;
 
@@ -766,18 +839,41 @@ async function main() {
                     .replace(/\s+/g, ' ')
                     .trim()
                     .slice(0, 350);
-                if (isSpamTrack) {
+                if (isSpamTrack || kept.length === 0) {
                     subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, totalCues: total, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0], removedTextPreview: textPreview });
                     console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues, ${kept.length} clean) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
-                    const cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
+                    let cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
                     const cleanBody = isAss ? [...(headerLines || []), ...kept].join('\n') + '\n' : kept.join('\n\n') + '\n';
                     fs.writeFileSync(cleanPath, cleanBody, 'utf8');
-                    const att = { origId: sub.id, path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '', oldTrackName: trackName, isSdh };
-                    cleanedSrtAttachments.push(att);
-                    subStatsList.push({ id: sub.id, lang: att.language, stats: sdhStats, att });
-                    subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
-                    console.log(`[SUB] Cleaned #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
+                    let cleanValid = true;
+                    try {
+                        await runCmd('mkvmerge', ['-J', cleanPath]);
+                    } catch {
+                        cleanValid = false;
+                        if (!isAss) {
+                            const fixedPath = path.join(WORK_DIR, `sub_${sub.id}_fixed.srt`);
+                            try {
+                                await runCmd('ffmpeg', ['-y', '-v', 'error', '-i', cleanPath, '-c:s', 'srt', fixedPath]);
+                                await runCmd('mkvmerge', ['-J', fixedPath]);
+                                cleanPath = fixedPath;
+                                cleanValid = true;
+                            } catch {}
+                        }
+                    }
+                    if (!cleanValid) {
+                        console.warn(`[SUB] Cleaned #${sub.id} rejected by mkvmerge, keeping original track safely`);
+                        cleanSubIds.push(sub.id);
+                        subSdhMap.set(sub.id, isSdh);
+                        subStatsList.push({ id: sub.id, lang, stats: sdhStats, att: null });
+                        subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total, note: 'kept original (clean fallback)' });
+                    } else {
+                        const att = { origId: sub.id, path: cleanPath, language: lang === 'und' ? 'eng' : lang, trackName: '', oldTrackName: trackName, isSdh };
+                        cleanedSrtAttachments.push(att);
+                        subStatsList.push({ id: sub.id, lang: att.language, stats: sdhStats, att });
+                        subtitleReport.kept.push({ id: sub.id, language: lang, trackName, isSdh, totalCues: total, keptCues: kept.length, note: `cleaned (${removedSamples.length} promo cues removed)` });
+                        console.log(`[SUB] Cleaned #${sub.id} (${lang}${isSdh ? ' SDH' : ''}) — removed ${removedSamples.length} promo cues, kept ${kept.length}`);
+                    }
                 } else {
                     // Subtitle text itself has NO domains/promo — ALWAYS keep it (even if trackName had VegaMovies; mkvmerge replaces track_name with MovieHubBD.Com)
                     cleanSubIds.push(sub.id);
