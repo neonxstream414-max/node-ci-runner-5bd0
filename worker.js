@@ -290,6 +290,20 @@ function scanSubtitleTextForDomains(text, extraDomains = [], worldTlds = null) {
     return null;
 }
 
+function isBinarySubtitleBuffer(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+    // PGS (.sup) starts with "PG" + control/NUL bytes; binary formats (PGS/VobSub/DVB) contain NUL bytes
+    if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x47 && buf.includes(0)) return true;
+    if (buf.includes(0)) return true;
+    const sampleLen = Math.min(buf.length, 512);
+    let ctrl = 0;
+    for (let i = 0; i < sampleLen; i++) {
+        const b = buf[i];
+        if (b < 32 && b !== 9 && b !== 10 && b !== 13) ctrl++;
+    }
+    return (ctrl / sampleLen) > 0.05;
+}
+
 function cleanSrtCues(srtText, extraDomains = [], worldTlds = null) {
     const raw = String(srtText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
     const promoRx = /\b(?:download(?:ed)?\s+from|join\s+(?:our\s+)?(?:telegram|t\.me|channel|group|discord|whatsapp)|join\s+us\s+(?:on|at)\s+(?:telegram|t\.me|http|www|@)|official\s+telegram|visit\s+(?:our\s+)?(?:website|site|telegram|channel)|visit\s+us\s+(?:on|at)\s+(?:http|www)|subtitles?\s+by|synced\s+by|encoded\s+by|ripped\s+by|vegamov|rogmov|hdhub|moviesmod|katmovie)\b/i;
@@ -813,34 +827,70 @@ async function main() {
             const sub = subTracks[subIdx];
             const lang = sub.properties?.language || 'und';
             const trackName = String(sub.properties?.track_name || '');
+            const subCodec = String(sub.codec || '');
+            const subCodecId = String(sub.properties?.codec_id || '');
+            const isBitmapSub = /PGS|VOBSUB|DVBSUB|BITMAP/i.test(`${subCodec} ${subCodecId}`);
+            if (isBitmapSub) {
+                // Bitmap/image subtitle (HDMV PGS, VobSub, DVB) — never feed raw binary to SRT parser; mkvmerge replaces track_name cleanly
+                const isSdh = detectIsSdh(sub, '');
+                cleanSubIds.push(sub.id);
+                subSdhMap.set(sub.id, isSdh);
+                subtitleReport.kept.push({ id: sub.id, language: lang, trackName, codec: subCodec, isSdh, note: 'bitmap/non-text kept safely' });
+                console.log(`[SUB] Keeping bitmap track #${sub.id} (${lang}, ${subCodec || subCodecId || 'bitmap'}) safely`);
+                continue;
+            }
             const trackMatch = scanSubtitleTextForDomains(trackName, job.subtitleDomains || [], worldTlds);
             const tempSrt = path.join(WORK_DIR, `sub_${sub.id}.srt`);
             const tempRaw = path.join(WORK_DIR, `sub_${sub.id}.raw`);
             let text = '';
+            let extractedBinary = false;
             try {
                 await runCmd('ffmpeg', ['-y', '-v', 'error', '-i', inputPath, '-map', `0:s:${subIdx}`, '-c:s', 'srt', tempSrt]);
-                if (fs.existsSync(tempSrt)) text = fs.readFileSync(tempSrt, 'utf8');
+                if (fs.existsSync(tempSrt)) {
+                    const rawBuf = fs.readFileSync(tempSrt);
+                    if (isBinarySubtitleBuffer(rawBuf)) extractedBinary = true;
+                    else text = rawBuf.toString('utf8');
+                }
             } catch {
                 try {
                     await runCmd('mkvextract', ['tracks', inputPath, `${sub.id}:${tempRaw}`]);
-                    if (fs.existsSync(tempRaw)) text = fs.readFileSync(tempRaw, 'utf8');
+                    if (fs.existsSync(tempRaw)) {
+                        const rawBuf = fs.readFileSync(tempRaw);
+                        if (isBinarySubtitleBuffer(rawBuf)) extractedBinary = true;
+                        else text = rawBuf.toString('utf8');
+                    }
                 } catch {}
             }
-            if (text) {
+            if (text && !extractedBinary) {
                 const sdhStats = getSdhStats(sub, text);
                 const isSdh = detectIsSdh(sub, text);
                 const { total, kept, removedSamples, isAss, headerLines } = cleanSrtCues(text, job.subtitleDomains || [], worldTlds);
                 const promoRatio = removedSamples.length / Math.max(1, total);
                 const isSpamTrack = removedSamples.length > 0 && (total <= 60 || kept.length < 80 || promoRatio > 0.25);
                 const textPreview = String(text || '')
+                    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFD]/g, '')
                     .replace(/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/g, '')
                     .replace(/^\d+\s*$/gm, '')
                     .replace(/<[^>]+>|\{\\[^}]+\}/g, '')
                     .replace(/\s+/g, ' ')
                     .trim()
                     .slice(0, 350);
-                if (isSpamTrack || kept.length === 0) {
-                    subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, totalCues: total, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0], removedTextPreview: textPreview });
+                if (total === 0 && removedSamples.length === 0) {
+                    const rawHit = scanSubtitleTextForDomains(text, job.subtitleDomains || [], worldTlds);
+                    if (rawHit) {
+                        subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, codec: subCodec, totalCues: 0, reason: 'Spam/Promo track (unparsed text)', matchedSample: rawHit, removedTextPreview: textPreview });
+                        console.log(`[SUB] Avoiding spam unparsed track #${sub.id} (${lang}) — ${rawHit}`);
+                    } else if (!textPreview) {
+                        subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, codec: subCodec, totalCues: 0, reason: 'Empty subtitle track (0 cues)', removedTextPreview: '' });
+                        console.log(`[SUB] Skipping empty subtitle track #${sub.id} (${lang})`);
+                    } else {
+                        cleanSubIds.push(sub.id);
+                        subSdhMap.set(sub.id, isSdh);
+                        subtitleReport.kept.push({ id: sub.id, language: lang, trackName, codec: subCodec, isSdh, totalCues: 0, note: 'non-srt clean text kept safely' });
+                        console.log(`[SUB] Keeping non-SRT clean track #${sub.id} (${lang}) safely`);
+                    }
+                } else if (isSpamTrack || kept.length === 0) {
+                    subtitleReport.avoided.push({ id: sub.id, language: lang, trackName, codec: subCodec, totalCues: total, reason: `Spam/Promo track (${total} cues, ${kept.length} clean)`, matchedSample: removedSamples[0], removedTextPreview: textPreview });
                     console.log(`[SUB] Avoiding spam track #${sub.id} (${lang}, ${total} cues, ${kept.length} clean) — ${removedSamples[0]}`);
                 } else if (removedSamples.length > 0) {
                     let cleanPath = path.join(WORK_DIR, isAss ? `sub_${sub.id}_clean.ass` : `sub_${sub.id}_clean.srt`);
